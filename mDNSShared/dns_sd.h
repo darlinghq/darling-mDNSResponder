@@ -75,7 +75,7 @@ extern "C" {
 /* Set to 1 if libdispatch is supported
  * Note: May also be set by project and/or Makefile
  */
-#if defined(__APPLE__)
+#if defined(__APPLE__) && !defined(DARLING_NO_LIBDISPATCH)
 #define _DNS_SD_LIBDISPATCH 1
 #else
 #define _DNS_SD_LIBDISPATCH 0
