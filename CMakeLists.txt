@@ -27,8 +27,16 @@ set(DYLIB_INSTALL_NAME "/usr/lib/system/libsystem_dnssd.dylib")
 set(DYLIB_COMPAT_VERSION "1.0.0")
 set(DYLIB_CURRENT_VERSION "1096.60.2")
 
+# The ppc slice has the client library of the portable flavour: no libdispatch (DNSServiceSetDispatchQueue is
+# compiled out), no Blocks and no mach based DNSServiceDiscovery.c
 add_circular(system_dnssd
-	FAT
+	FAT PPC PPC_STRICT
+	PPC_SOURCES
+		mDNSShared/dnssd_clientlib.c
+		mDNSShared/dnssd_clientstub.c
+		mDNSShared/dnssd_ipc.c
+		darling/client/dnssd_compat.c
+	PPC_SIBLINGS system_c system_kernel platform system_malloc system_pthread system_dyld system_asl
 	SOURCES
 		mDNSMacOSX/DNSServiceDiscovery.c
 		mDNSShared/dnssd_clientlib.c
