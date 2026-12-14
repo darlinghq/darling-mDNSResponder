@@ -63,6 +63,25 @@ target_compile_definitions(system_dnssd_obj PRIVATE
 install(TARGETS system_dnssd DESTINATION libexec/darling/usr/lib/system)
 
 #
+# Private mDNS client utilities
+#
+set(DYLIB_INSTALL_NAME "/usr/lib/libmdns.dylib")
+set(DYLIB_COMPAT_VERSION "1.0.0")
+set(DYLIB_CURRENT_VERSION "1.0.0")
+
+add_darling_library(mdns SHARED
+	mDNSMacOSX/mdns_objects/mdns_address.c
+	mDNSMacOSX/mdns_objects/mdns_object.c
+	mDNSMacOSX/mdns_objects/mdns_objects.m
+	mDNSMacOSX/mdns_objects/mdns_tlv.c
+	mDNSMacOSX/mdns_objects/mdns_xpc.c
+)
+make_fat(mdns)
+target_include_directories(mdns PRIVATE Clients/dnssdutil)
+target_link_libraries(mdns PRIVATE system CoreFoundation Foundation)
+install(TARGETS mdns DESTINATION libexec/darling/usr/lib)
+
+#
 # Darling's mDNSResponder: the dnssd_ipc server on top of the host's Avahi
 #
 add_subdirectory(darling/daemon)

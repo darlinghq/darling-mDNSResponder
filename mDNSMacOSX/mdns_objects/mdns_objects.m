@@ -36,19 +36,19 @@
 
 - (NSString *)description
 {
-	NSString * const nsstr = (NSString *)CFBridgingTransfer(mdns_object_copy_description_as_cfstring(self));
+	NSString * const nsstr = (NSString *)mdns_object_copy_description_as_cfstring(self);
 	return arc_safe_autorelease(nsstr);
 }
 
 - (NSString *)debugDescription
 {
-	NSString * const nsstr = (NSString *)CFBridgingTransfer(mdns_object_copy_debug_description_as_cfstring(self));
+	NSString * const nsstr = (NSString *)mdns_object_copy_debug_description_as_cfstring(self);
 	return arc_safe_autorelease(nsstr);
 }
 
 - (NSString *)redactedDescription
 {
-	NSString * const nsstr = (NSString *)CFBridgingTransfer(mdns_object_copy_redacted_description_as_cfstring(self));
+	NSString * const nsstr = (NSString *)mdns_object_copy_redacted_description_as_cfstring(self);
 	return arc_safe_autorelease(nsstr);
 }
 

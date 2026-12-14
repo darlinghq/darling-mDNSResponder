@@ -33,7 +33,7 @@ mdns_xpc_create_dictionary_from_plist_data(const uint8_t * const bytes, const si
 	require_action_quiet(data, exit, err = kNoMemoryErr);
 
 	plist = CFPropertyListCreateWithData(NULL, data, kCFPropertyListImmutable, NULL, NULL);
-	ForgetCF(&data);
+	CFRelease(data);
 	require_action_quiet(plist, exit, err = kFormatErr);
 	require_action_quiet(CFGetTypeID(plist) == CFDictionaryGetTypeID(), exit, err = kTypeErr);
 
@@ -46,6 +46,8 @@ exit:
 	if (out_error) {
 		*out_error = err;
 	}
-	ForgetCF(&plist);
+	if (plist) {
+		CFRelease(plist);
+	}
 	return dictionary;
 }

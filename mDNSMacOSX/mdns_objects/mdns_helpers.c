@@ -26,31 +26,6 @@ MDNS_LOG_CATEGORY_DEFINE(helpers, "helpers");
 
 //======================================================================================================================
 
-int
-mdns_snprintf_add(char **ptr, const char *lim, const char *fmt, ...)
-{
-	va_list args;
-	char * const dst = ptr ? *ptr : NULL;
-	const size_t len = (size_t)(lim - dst);
-	va_start(args, fmt);
-	const int n = vsnprintf(dst, len, fmt, args);
-	va_end(args);
-	require_quiet(n >= 0, exit);
-
-	if (ptr) {
-		if (((size_t)n) > len) {
-			*ptr = dst + len;
-		} else {
-			*ptr = dst + n;
-		}
-	}
-
-exit:
-	return n;
-}
-
-//======================================================================================================================
-
 OSStatus
 mdns_replace_string(char **string_ptr, const char *replacement)
 {

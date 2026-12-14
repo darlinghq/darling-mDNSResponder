@@ -21,13 +21,23 @@
 #include "mdns_objects.h"
 
 #include <CoreUtils/CoreUtils.h>
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <errno.h>
+#include <net/if.h>
+#include <stdlib.h>
+#include <string.h>
 
 //======================================================================================================================
 // MARK: - Address Kind Definition
 
 struct mdns_address_s {
 	struct mdns_object_s	base;		// Object base.
-	sockaddr_ip				sip;		// Underlying sockaddr structure.
+	union {
+		struct sockaddr sa;
+		struct sockaddr_in v4;
+		struct sockaddr_in6 v6;
+	} sip;		// Underlying sockaddr structure.
 	char *					if_name;	// Interface name of IPv6 scope ID.
 };
 
@@ -48,7 +58,7 @@ mdns_address_create_ipv4(uint32_t addr, uint16_t port)
 	require_quiet(obj, exit);
 
 	struct sockaddr_in * const sa = &obj->sip.v4;
-	SIN_LEN_SET(sa);
+	sa->sin_len = sizeof(*sa);
 	sa->sin_family		= AF_INET;
 	sa->sin_port		= htons(port);
 	sa->sin_addr.s_addr	= htonl(addr);
@@ -66,7 +76,7 @@ mdns_address_create_ipv6(const uint8_t addr[static 16], uint16_t port, uint32_t 
 	require_quiet(obj, exit);
 
 	struct sockaddr_in6 * const sa = &obj->sip.v6;
-	SIN6_LEN_SET(sa);
+	sa->sin6_len = sizeof(*sa);
 	sa->sin6_family		= AF_INET6;
 	sa->sin6_port		= htons(port);
 	memcpy(sa->sin6_addr.s6_addr, addr, 16);
@@ -74,7 +84,7 @@ mdns_address_create_ipv6(const uint8_t addr[static 16], uint16_t port, uint32_t 
 	if (sa->sin6_scope_id != 0) {
 		char name_buf[IF_NAMESIZE + 1];
 		const char *name_ptr = if_indextoname(sa->sin6_scope_id, name_buf);
-		const int name_err = map_global_value_errno(name_ptr, name_ptr);
+		const int name_err = name_ptr ? 0 : errno;
 		if (!name_err) {
 			obj->if_name = strdup(name_ptr);
 		} else {
@@ -158,7 +168,7 @@ mdns_address_create_from_ip_address_string(const char *addr_str)
 	if (port_str) {
 		require_quiet(*port_str != '\0', exit);
 		const char *ptr;
-		for (ptr = port_str; isdigit_safe(*ptr); ++ptr) {
+		for (ptr = port_str; isdigit((unsigned char)*ptr); ++ptr) {
 			const int c = *ptr;
 			port = (10 * port) + (uint32_t)(c - '0');
 			require_quiet(port <= UINT16_MAX, exit);
@@ -168,8 +178,9 @@ mdns_address_create_from_ip_address_string(const char *addr_str)
 	if (addr_is_ipv6) {
 		address = mdns_address_create_ipv6(addr_bytes, (uint16_t)port, scope_id);
 	} else {
-		const uint32_t ipv4 = ReadBig32(addr_bytes);
-		address = mdns_address_create_ipv4(ipv4, (uint16_t)port);
+		uint32_t ipv4;
+		memcpy(&ipv4, addr_bytes, sizeof(ipv4));
+		address = mdns_address_create_ipv4(ntohl(ipv4), (uint16_t)port);
 	}
 
 exit:
@@ -226,10 +237,10 @@ _mdns_address_parse_ipv6(const char * const start, const char *end, uint8_t out_
 		memcpy(name_ptr, zone_id, zone_id_len);
 		name_ptr[zone_id_len] = '\0';
 		scope_id = if_nametoindex(name_ptr);
-		ForgetMem(&name_mem);
+		free(name_mem);
 		if (scope_id == 0) {
 			uint64_t u64 = 0;
-			for (ptr = zone_id; (ptr < end) && isdigit_safe(*ptr); ++ptr) {
+			for (ptr = zone_id; (ptr < end) && isdigit((unsigned char)*ptr); ++ptr) {
 				const int c = *ptr;
 				u64 = (10 * u64) + (uint32_t)(c - '0');
 				require_action_quiet(u64 <= UINT32_MAX, exit, err = kMalformedErr);
@@ -287,7 +298,7 @@ _mdns_address_copy_description(mdns_address_t me, const bool debug, const bool p
 	char *				description	= NULL;
 	char				buffer[128];
 	char *				dst			= buffer;
-	const char * const	lim			= &buffer[countof(buffer)];
+	const char * const	lim			= &buffer[sizeof(buffer)];
 	int					n;
 
 	*dst = '\0';
@@ -391,5 +402,5 @@ _mdns_address_equal(mdns_address_t me, mdns_address_t other)
 static void
 _mdns_address_finalize(__unused mdns_address_t me)
 {
-	ForgetMem(&me->if_name);
+	free(me->if_name);
 }
