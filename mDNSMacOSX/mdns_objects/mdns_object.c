@@ -20,6 +20,7 @@
 #include "mdns_objects.h"
 
 #include <CoreUtils/CoreUtils.h>
+#include <stdlib.h>
 
 //======================================================================================================================
 // MARK: - Object Kind Definition
@@ -135,7 +136,7 @@ mdns_object_copy_description_as_cfstring_ex(mdns_object_t me, bool debug, bool p
 	cstring = NULL;
 
 exit:
-	FreeNullSafe(cstring);
+	free(cstring);
 	return description;
 }
 

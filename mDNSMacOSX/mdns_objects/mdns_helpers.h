@@ -20,14 +20,30 @@
 #include "mdns_base.h"
 
 #include <MacTypes.h>
+#include <dispatch/dispatch.h>
+#include <os/log.h>
+#include <stdarg.h>
+#include <stdio.h>
 #include <netinet/in.h>
 
 MDNS_ASSUME_NONNULL_BEGIN
 
 __BEGIN_DECLS
 
-int
-mdns_snprintf_add(char * _Nonnull * _Nonnull ptr, const char * _Nullable lim, const char *fmt, ...);
+static inline int
+mdns_snprintf_add(char **ptr, const char *limit, const char *format, ...)
+{
+	char *dst = *ptr;
+	const size_t size = (size_t)(limit - dst);
+	va_list args;
+	va_start(args, format);
+	const int count = vsnprintf(dst, size, format, args);
+	va_end(args);
+	if (count >= 0) {
+		*ptr = dst + ((size_t)count < size ? (size_t)count : size);
+	}
+	return count;
+}
 
 OSStatus
 mdns_replace_string(char * _Nullable * _Nonnull string_ptr, const char * _Nullable new_string);

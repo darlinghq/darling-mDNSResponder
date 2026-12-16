@@ -17,6 +17,7 @@
 #include "mdns_tlv.h"
 
 #include <CoreUtils/CoreUtils.h>
+#include <string.h>
 
 //======================================================================================================================
 // MARK: - Type-Length Headers
@@ -90,7 +91,7 @@ mdns_tlv16_set(uint8_t * const dst, const uint8_t * const limit, const uint16_t 
 {
 	OSStatus err;
 	mdns_tl16_t *tl;
-	require_action_quiet(!limit || ((limit - dst) >= (ptrdiff_t)(sizeof(tl) + length)), exit, err = kUnderrunErr);
+	require_action_quiet(!limit || ((limit - dst) >= (ptrdiff_t)(sizeof(*tl) + length)), exit, err = kUnderrunErr);
 
 	tl = (mdns_tl16_t *)dst;
 	_mdns_tl16_init(tl, type, length);
@@ -121,7 +122,7 @@ mdns_tlv16_get_required_length(const uint16_t value_length)
 static uint16_t
 _mdns_tl16_get_type(const mdns_tl16_t * const tl)
 {
-	return ReadBig16(tl->type);
+	return ((uint16_t)tl->type[0] << 8) | tl->type[1];
 }
 
 //======================================================================================================================
@@ -129,7 +130,7 @@ _mdns_tl16_get_type(const mdns_tl16_t * const tl)
 static uint16_t
 _mdns_tl16_get_length(const mdns_tl16_t * const tl)
 {
-	return ReadBig16(tl->length);
+	return ((uint16_t)tl->length[0] << 8) | tl->length[1];
 }
 
 //======================================================================================================================
@@ -137,6 +138,8 @@ _mdns_tl16_get_length(const mdns_tl16_t * const tl)
 static void
 _mdns_tl16_init(mdns_tl16_t * const tl, const uint16_t type, const uint16_t length)
 {
-	WriteBig16(tl->type, type);
-	WriteBig16(tl->length, length);
+	tl->type[0] = (uint8_t)(type >> 8);
+	tl->type[1] = (uint8_t)type;
+	tl->length[0] = (uint8_t)(length >> 8);
+	tl->length[1] = (uint8_t)length;
 }
