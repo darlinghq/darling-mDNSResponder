@@ -1,11 +1,11 @@
 /*
- * Copyright (c) 2002-2020 Apple Inc. All rights reserved.
+ * Copyright (c) 2002-2025 Apple Inc. All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
  *
- *     http://www.apache.org/licenses/LICENSE-2.0
+ *     https://www.apache.org/licenses/LICENSE-2.0
  *
  * Unless required by applicable law or agreed to in writing, software
  * distributed under the License is distributed on an "AS IS" BASIS,
@@ -21,21 +21,10 @@
 
 #include "uDNS.h"
 
-#if MDNSRESPONDER_SUPPORTS(APPLE, METRICS)
-#include "Metrics.h"
-#endif
 
-#if MDNSRESPONDER_SUPPORTS(APPLE, SYMPTOMS)
-#include "SymptomReporter.h"
-#endif
 
-#if MDNSRESPONDER_SUPPORTS(APPLE, QUERIER)
-#include "QuerierSupport.h"
-#endif
 
-#if MDNSRESPONDER_SUPPORTS(APPLE, DNSSECv2)
-#include "dnssec_v2.h"
-#endif // MDNSRESPONDER_SUPPORTS(APPLE, DNSSECv2)
+#include "mdns_strict.h"
 
 #if (defined(_MSC_VER))
 // Disable "assignment within conditional expression".
@@ -70,12 +59,14 @@ extern mDNS mDNSStorage;
             (m)->NextuDNSEvent = ((rr)->LastAPTime + (rr)->ThisAPInterval);                                                                         \
 }
 
+#if MDNSRESPONDER_SUPPORTS(COMMON, DNS_PUSH)
+    #define DNS_PUSH_SERVER_INVALID_SERIAL 0
+#endif
+
 #ifndef UNICAST_DISABLED
 
 // ***************************************************************************
-#if COMPILER_LIKES_PRAGMA_MARK
-#pragma mark - General Utility Functions
-#endif
+// MARK: - General Utility Functions
 
 // set retry timestamp for record with exponential backoff
 mDNSlocal void SetRecordRetry(mDNS *const m, AuthRecord *rr, mDNSu32 random)
@@ -117,11 +108,8 @@ mDNSlocal void SetRecordRetry(mDNS *const m, AuthRecord *rr, mDNSu32 random)
 }
 
 // ***************************************************************************
-#if COMPILER_LIKES_PRAGMA_MARK
-#pragma mark - Name Server List Management
-#endif
+// MARK: - Name Server List Management
 
-#if !MDNSRESPONDER_SUPPORTS(APPLE, QUERIER)
 mDNSexport DNSServer *mDNS_AddDNSServer(mDNS *const m, const domainname *domain, const mDNSInterfaceID interface,
     const mDNSs32 serviceID, const mDNSAddr *addr, const mDNSIPPort port, ScopeType scopeType, mDNSu32 timeout,
     mDNSBool isCell, mDNSBool isExpensive, mDNSBool isConstrained, mDNSBool isCLAT46, mDNSu32 resGroupID,
@@ -138,7 +126,7 @@ mDNSexport DNSServer *mDNS_AddDNSServer(mDNS *const m, const domainname *domain,
 
     if (!domain) domain = (const domainname *)"";
 
-    LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_INFO,
+    LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT,
         "mDNS_AddDNSServer(%d): Adding " PRI_IP_ADDR " for " PRI_DM_NAME " interface " PUB_S " (%p), serviceID %u, "
         "scopeType %d, resGroupID %u" PUB_S PUB_S PUB_S PUB_S PUB_S PUB_S PUB_S,
         dnsCount + 1, addr, DM_NAME_PARAM(domain), InterfaceNameForID(&mDNSStorage, interface), interface, serviceID,
@@ -189,9 +177,6 @@ mDNSexport DNSServer *mDNS_AddDNSServer(mDNS *const m, const domainname *domain,
     {
         if (server->flags & DNSServerFlag_Delete)
         {
-#if MDNSRESPONDER_SUPPORTS(APPLE, SYMPTOMS)
-            server->flags &= ~DNSServerFlag_Unreachable;
-#endif
             server->flags &= ~DNSServerFlag_Delete;
         }
         server->isExpensive   = isExpensive;
@@ -245,12 +230,12 @@ mDNSexport void PenalizeDNSServer(mDNS *const m, DNSQuestion *q, mDNSOpaque16 re
 
     mDNS_CheckLock(m);
 
-    LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_INFO,
+    LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT,
               "PenalizeDNSServer: Penalizing DNS server " PRI_IP_ADDR " question for question %p " PRI_DM_NAME " (" PUB_S ") SuppressUnusable %d",
               (q->qDNSServer ? &q->qDNSServer->addr : mDNSNULL), q, DM_NAME_PARAM(&q->qname), DNSTypeName(q->qtype), q->SuppressUnusable);
 
     // If we get error from any DNS server, remember the error. If all of the servers,
-    // return the error, then return the first error. 
+    // return the error, then return the first error.
     if (mDNSOpaque16IsZero(q->responseFlags))
         q->responseFlags = responseFlags;
 
@@ -270,17 +255,17 @@ mDNSexport void PenalizeDNSServer(mDNS *const m, DNSQuestion *q, mDNSOpaque16 re
 
     if (!StrictUnicastOrdering)
     {
-        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_INFO, "PenalizeDNSServer: Strict Unicast Ordering is FALSE");
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT, "PenalizeDNSServer: Strict Unicast Ordering is FALSE");
         // We penalize the server so that new queries don't pick this server for DNSSERVER_PENALTY_TIME
         // XXX Include other logic here to see if this server should really be penalized
         //
         if (q->qtype == kDNSType_PTR)
         {
-            LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_INFO, "PenalizeDNSServer: Not Penalizing PTR question");
+            LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT, "PenalizeDNSServer: Not Penalizing PTR question");
         }
         else if ((rcode == kDNSFlag1_RC_FormErr) || (rcode == kDNSFlag1_RC_ServFail) || (rcode == kDNSFlag1_RC_NotImpl))
         {
-            LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_INFO,
+            LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT,
                       "PenalizeDNSServer: Not Penalizing DNS Server since it at least responded with rcode %d", rcode);
         }
         else
@@ -290,7 +275,7 @@ mDNSexport void PenalizeDNSServer(mDNS *const m, DNSQuestion *q, mDNSOpaque16 re
             {
                 reason = " because server refused to answer";
             }
-            LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_INFO, "PenalizeDNSServer: Penalizing question type %d" PUB_S,
+            LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT, "PenalizeDNSServer: Penalizing question type %d" PUB_S,
                       q->qtype, reason);
             q->qDNSServer->penaltyTime = NonZeroTime(m->timenow + DNSSERVER_PENALTY_TIME);
         }
@@ -319,7 +304,7 @@ end:
             // is slow in responding and we have sent three queries. When we repeatedly call, it is
             // okay to receive the same NULL DNS server. Next time we try to send the query, we will
             // realize and re-initialize the DNS servers.
-            LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_INFO, "PenalizeDNSServer: GetServerForQuestion returned the same server NULL");
+            LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT, "PenalizeDNSServer: GetServerForQuestion returned the same server NULL");
         }
     }
     else
@@ -329,7 +314,7 @@ end:
 
         if (new)
         {
-            LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_INFO,
+            LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT,
                       "PenalizeDNSServer: Server for " PRI_DM_NAME " (" PUB_S ") changed to " PRI_IP_ADDR ":%d (" PRI_DM_NAME ")",
                       DM_NAME_PARAM(&q->qname), DNSTypeName(q->qtype), &q->qDNSServer->addr, mDNSVal16(q->qDNSServer->port), DM_NAME_PARAM(&q->qDNSServer->domain));
             // We want to try the next server immediately. As the question may already have backed off, reset
@@ -359,7 +344,7 @@ end:
             // the next query will not happen until cache expiry. If it is a long lived question,
             // AnswerCurrentQuestionWithResourceRecord will not set it to MaxQuestionInterval. In that case,
             // we want the normal backoff to work.
-            LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_INFO,
+            LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT,
                       "PenalizeDNSServer: Server for %p, " PRI_DM_NAME " (" PUB_S ") changed to NULL, Interval %d",
                       q, DM_NAME_PARAM(&q->qname), DNSTypeName(q->qtype), q->ThisQInterval);
         }
@@ -367,12 +352,9 @@ end:
 
     }
 }
-#endif // !MDNSRESPONDER_SUPPORTS(APPLE, QUERIER)
 
 // ***************************************************************************
-#if COMPILER_LIKES_PRAGMA_MARK
-#pragma mark - authorization management
-#endif
+// MARK: - authorization management
 
 mDNSlocal DomainAuthInfo *GetAuthInfoForName_direct(mDNS *m, const domainname *const name)
 {
@@ -406,7 +388,8 @@ mDNSexport DomainAuthInfo *GetAuthInfoForName_internal(mDNS *m, const domainname
         {
             DNSQuestion *q;
             DomainAuthInfo *info = *p;
-            LogInfo("GetAuthInfoForName_internal deleting expired key %##s %##s", info->domain.c, info->keyname.c);
+            LogRedact(MDNS_LOG_CATEGORY_UDNS, MDNS_LOG_DEFAULT, "GetAuthInfoForName_internal deleting expired key " PRI_DM_NAME " " PRI_DM_NAME,
+                DM_NAME_PARAM(&info->domain), DM_NAME_PARAM(&info->keyname));
             *p = info->next;    // Cut DomainAuthInfo from list *before* scanning our question list updating AuthInfo pointers
             for (q = m->Questions; q; q=q->next)
                 if (q->AuthInfo == info)
@@ -444,9 +427,22 @@ mDNSexport mStatus mDNS_SetSecretForDomain(mDNS *m, DomainAuthInfo *info,
 {
     DNSQuestion *q;
     DomainAuthInfo **p = &m->AuthInfoList;
-    if (!info || !b64keydata) { LogMsg("mDNS_SetSecretForDomain: ERROR: info %p b64keydata %p", info, b64keydata); return(mStatus_BadParamErr); }
+    if (!info || !b64keydata)
+    {
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_ERROR, "No DomainAuthInfo or Base64 encoded secret - "
+            "info: %p, b64keydata: %p", info, b64keydata);
+        return mStatus_BadParamErr;
+    }
 
-    LogInfo("mDNS_SetSecretForDomain: domain %##s key %##s", domain->c, keyname->c);
+    if (DNSDigest_ConstructHMACKeyfromBase64(info, b64keydata) < 0)
+    {
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_INFO, "Could not convert shared secret from base64 - "
+            "domain: " PRI_DM_NAME ", key name: " PRI_DM_NAME ".", DM_NAME_PARAM(domain), DM_NAME_PARAM(keyname));
+        return mStatus_BadParamErr;
+    }
+
+    LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_INFO, "Setting shared secret for domain - "
+        "domain: " PRI_DM_NAME ", key name: " PRI_DM_NAME ".", DM_NAME_PARAM(domain), DM_NAME_PARAM(keyname));
 
     AssignDomainName(&info->domain,  domain);
     AssignDomainName(&info->keyname, keyname);
@@ -458,19 +454,17 @@ mDNSexport mStatus mDNS_SetSecretForDomain(mDNS *m, DomainAuthInfo *info,
         info->port = *port;
     else
         info->port = zeroIPPort;
-    mDNS_snprintf(info->b64keydata, sizeof(info->b64keydata), "%s", b64keydata);
-
-    if (DNSDigest_ConstructHMACKeyfromBase64(info, b64keydata) < 0)
-    {
-        LogMsg("mDNS_SetSecretForDomain: ERROR: Could not convert shared secret from base64: domain %##s key %##s %s", domain->c, keyname->c, mDNS_LoggingEnabled ? b64keydata : "");
-        return(mStatus_BadParamErr);
-    }
 
     // Don't clear deltime until after we've ascertained that b64keydata is valid
     info->deltime = 0;
 
     while (*p && (*p) != info) p=&(*p)->next;
-    if (*p) {LogInfo("mDNS_SetSecretForDomain: Domain %##s Already in list", (*p)->domain.c); return(mStatus_AlreadyRegistered);}
+    if (*p)
+    {
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_INFO, "DomainAuthInfo already in the list - "
+            "domain: " PRI_DM_NAME, DM_NAME_PARAM(&(*p)->domain));
+        return mStatus_AlreadyRegistered;
+    }
 
     info->next = mDNSNULL;
     *p = info;
@@ -481,9 +475,11 @@ mDNSexport mStatus mDNS_SetSecretForDomain(mDNS *m, DomainAuthInfo *info,
         DomainAuthInfo *newinfo = GetAuthInfoForQuestion(m, q);
         if (q->AuthInfo != newinfo)
         {
-            debugf("mDNS_SetSecretForDomain updating q->AuthInfo from %##s to %##s for %##s (%s)",
-                   q->AuthInfo ? q->AuthInfo->domain.c : mDNSNULL,
-                   newinfo     ? newinfo->domain.c : mDNSNULL, q->qname.c, DNSTypeName(q->qtype));
+            LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEBUG, "Updating question's AuthInfo - "
+                "qname: " PRI_DM_NAME ", qtype: " PUB_DNS_TYPE ", old AuthInfo domain: " PRI_DM_NAME
+                ", new AuthInfo domain: " PRI_DM_NAME, DM_NAME_PARAM(&q->qname), DNS_TYPE_PARAM(q->qtype),
+                DM_NAME_PARAM(q->AuthInfo ? &q->AuthInfo->domain : mDNSNULL),
+                DM_NAME_PARAM(newinfo ? &newinfo->domain : mDNSNULL));
             q->AuthInfo = newinfo;
         }
     }
@@ -492,10 +488,7 @@ mDNSexport mStatus mDNS_SetSecretForDomain(mDNS *m, DomainAuthInfo *info,
 }
 
 // ***************************************************************************
-#if COMPILER_LIKES_PRAGMA_MARK
-#pragma mark -
-#pragma mark - NAT Traversal
-#endif
+// MARK: - NAT Traversal
 
 // Keep track of when to request/refresh the external address using NAT-PMP or UPnP/IGD,
 // and do so when necessary
@@ -571,7 +564,7 @@ mDNSlocal mStatus uDNS_SendNATMsg(mDNS *m, NATTraversalInfo *info, mDNSBool useP
 
     if (!info)
     {
-        LogMsg("uDNS_SendNATMsg called unexpectedly with NULL info");
+        LogRedact(MDNS_LOG_CATEGORY_NAT, MDNS_LOG_DEFAULT, "uDNS_SendNATMsg called unexpectedly with NULL info");
         return mStatus_BadParamErr;
     }
 
@@ -676,7 +669,9 @@ mDNSlocal mStatus uDNS_SendNATMsg(mDNS *m, NATTraversalInfo *info, mDNSBool useP
                 {
                     mStatus lnterr = LNT_MapPort(m, info);
                     if (lnterr)
-                        LogMsg("uDNS_SendNATMsg: LNT_MapPort returned error %d", lnterr);
+                    {
+                        LogRedact(MDNS_LOG_CATEGORY_NAT, MDNS_LOG_DEFAULT, "uDNS_SendNATMsg: LNT_MapPort returned error %d", lnterr);
+                    }
 
                     err = err ? err : lnterr; // PCP error takes precedence
                 }
@@ -920,12 +915,12 @@ mDNSexport mStatus mDNS_StopNATOperation_internal(mDNS *m, NATTraversalInfo *tra
     if (*ptr) *ptr = (*ptr)->next;      // If we found it, cut this NATTraversalInfo struct from our list
     else
     {
-        LogMsg("mDNS_StopNATOperation_internal: NATTraversalInfo %p not found in list", traversal);
+        LogRedact(MDNS_LOG_CATEGORY_NAT, MDNS_LOG_DEFAULT, "mDNS_StopNATOperation_internal: NATTraversalInfo %p not found in list", traversal);
         return(mStatus_BadReferenceErr);
     }
 
-    LogInfo("mDNS_StopNATOperation_internal %p %d %d %d %d", traversal,
-            traversal->Protocol, mDNSVal16(traversal->IntPort), mDNSVal16(traversal->RequestedPort), traversal->NATLease);
+    LogRedact(MDNS_LOG_CATEGORY_NAT, MDNS_LOG_DEFAULT, "mDNS_StopNATOperation_internal %p %d %d %d %u", traversal,
+        traversal->Protocol, mDNSVal16(traversal->IntPort), mDNSVal16(traversal->RequestedPort), traversal->NATLease);
 
     if (m->CurrentNATTraversal == traversal)
         m->CurrentNATTraversal = m->CurrentNATTraversal->next;
@@ -938,10 +933,10 @@ mDNSexport mStatus mDNS_StopNATOperation_internal(mDNS *m, NATTraversalInfo *tra
              (!p->Protocol && traversal->Protocol == NATOp_MapTCP && mDNSSameIPPort(traversal->IntPort, DiscardPort))) :
             (!p->Protocol || (p->Protocol == NATOp_MapTCP && mDNSSameIPPort(p->IntPort, DiscardPort))))
         {
-            LogInfo("Warning: Removed port mapping request %p Prot %d Int %d TTL %d "
-                    "duplicates existing port mapping request %p Prot %d Int %d TTL %d",
-                    traversal, traversal->Protocol, mDNSVal16(traversal->IntPort), traversal->NATLease,
-                            p,         p->Protocol, mDNSVal16(        p->IntPort),         p->NATLease);
+            LogRedact(MDNS_LOG_CATEGORY_NAT, MDNS_LOG_DEFAULT, "Warning: Removed port mapping request %p Prot %d Int %d TTL %u "
+                "duplicates existing port mapping request %p Prot %d Int %d TTL %u",
+                traversal, traversal->Protocol, mDNSVal16(traversal->IntPort), traversal->NATLease,
+                p, p->Protocol, mDNSVal16(p->IntPort), p->NATLease);
             unmap = mDNSfalse;
         }
     }
@@ -952,7 +947,10 @@ mDNSexport mStatus mDNS_StopNATOperation_internal(mDNS *m, NATTraversalInfo *tra
     #ifdef _LEGACY_NAT_TRAVERSAL_
     {
         mStatus err = LNT_UnmapPort(m, traversal);
-        if (err) LogMsg("Legacy NAT Traversal - unmap request failed with error %d", err);
+        if (err)
+        {
+            LogRedact(MDNS_LOG_CATEGORY_NAT, MDNS_LOG_DEFAULT, "Legacy NAT Traversal - unmap request failed with error %d", err);
+        }
     }
     #endif // _LEGACY_NAT_TRAVERSAL_
 
@@ -1002,15 +1000,44 @@ mDNSexport mStatus mDNS_StopNATOperation(mDNS *const m, NATTraversalInfo *traver
 }
 
 // ***************************************************************************
-#if COMPILER_LIKES_PRAGMA_MARK
-#pragma mark -
-#pragma mark - Long-Lived Queries
-#endif
+// MARK: - Long-Lived Queries
+
+mDNSlocal const char *LLQStateToString(LLQ_State state);
 
 // Lock must be held -- otherwise m->timenow is undefined
 mDNSlocal void StartLLQPolling(mDNS *const m, DNSQuestion *q)
 {
-    debugf("StartLLQPolling: %##s", q->qname.c);
+    const mDNSu32 request_id = q->request_id;
+    const mDNSu16 question_id = mDNSVal16(q->TargetQID);
+
+    if (q->ThisQInterval != -1)
+    {
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT, "[R%u->Q%u] Starting long-lived query polling - "
+            "qname: " PRI_DM_NAME ", qtype: " PUB_S ", LLQ_State: " PUB_S ".", request_id, question_id,
+            DM_NAME_PARAM(&q->qname), DNSTypeName(q->qtype), LLQStateToString(q->state));
+    }
+    else
+    {
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_FAULT,
+            "[R%u->Q%u] Not starting long-lived query polling since the question has been stopped - "
+            "qname: " PRI_DM_NAME ", qtype: " PUB_S ", LLQ_State: " PUB_S ".", request_id, question_id,
+            DM_NAME_PARAM(&q->qname), DNSTypeName(q->qtype), LLQStateToString(q->state));
+        return;
+    }
+
+    // If we start the LLQ poll for the question, then the query for getting the zone data can be canceled since zone
+    // data is not required for LLQ poll to work.
+    if (q->nta != mDNSNULL)
+    {
+        const DNSQuestion *const zone_question = &(q->nta->question);
+        const mDNSu16 zone_question_id = mDNSVal16(zone_question->TargetQID);
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT, "[R%u->Q%u->subQ%u] Stop getting the zone data - "
+            "zone qname: " PRI_DM_NAME ", zone qtype: " PUB_S ".", request_id, question_id, zone_question_id,
+            DM_NAME_PARAM(&zone_question->qname), DNSTypeName(zone_question->qtype));
+        CancelGetZoneData(m, q->nta);
+        q->nta = mDNSNULL;
+    }
+
     q->state = LLQ_Poll;
     q->ThisQInterval = INIT_UCAST_POLL_INTERVAL;
     // We want to send our poll query ASAP, but the "+ 1" is because if we set the time to now,
@@ -1019,6 +1046,7 @@ mDNSlocal void StartLLQPolling(mDNS *const m, DNSQuestion *q)
     SetNextQueryTime(m, q);
 }
 
+#if MDNSRESPONDER_SUPPORTS(COMMON, DNS_LLQ)
 mDNSlocal mDNSu8 *putLLQ(DNSMessage *const msg, mDNSu8 *ptr, const DNSQuestion *const question, const LLQOptData *const data)
 {
     AuthRecord rr;
@@ -1027,7 +1055,11 @@ mDNSlocal mDNSu8 *putLLQ(DNSMessage *const msg, mDNSu8 *ptr, const DNSQuestion *
 
     //!!!KRS when we implement multiple llqs per message, we'll need to memmove anything past the question section
     ptr = putQuestion(msg, ptr, msg->data + AbsoluteMaxDNSMessageData, &question->qname, question->qtype, question->qclass);
-    if (!ptr) { LogMsg("ERROR: putLLQ - putQuestion"); return mDNSNULL; }
+    if (!ptr)
+    {
+        LogRedact(MDNS_LOG_CATEGORY_UDNS, MDNS_LOG_DEFAULT, "ERROR: putLLQ - putQuestion");
+        return mDNSNULL;
+    }
 
     // locate OptRR if it exists, set pointer to end
     // !!!KRS implement me
@@ -1042,7 +1074,11 @@ mDNSlocal mDNSu8 *putLLQ(DNSMessage *const msg, mDNSu8 *ptr, const DNSQuestion *
     optRD->opt = kDNSOpt_LLQ;
     optRD->u.llq = *data;
     ptr = PutResourceRecordTTLJumbo(msg, ptr, &msg->h.numAdditionals, opt, 0);
-    if (!ptr) { LogMsg("ERROR: putLLQ - PutResourceRecordTTLJumbo"); return mDNSNULL; }
+    if (!ptr)
+    {
+        LogRedact(MDNS_LOG_CATEGORY_UDNS, MDNS_LOG_DEFAULT, "ERROR: putLLQ - PutResourceRecordTTLJumbo");
+        return mDNSNULL;
+    }
 
     return ptr;
 }
@@ -1176,7 +1212,7 @@ mDNSexport uDNS_LLQType uDNS_recvLLQResponse(mDNS *const m, const DNSMessage *co
                 if (q->state == LLQ_Poll) debugf("uDNS_LLQ_Events: q->state == LLQ_Poll msg->h.id %d q->TargetQID %d", mDNSVal16(msg->h.id), mDNSVal16(q->TargetQID));
                 if (q->state == LLQ_Poll && mDNSSameOpaque16(msg->h.id, q->TargetQID))
                 {
-                    m->rec.r.resrec.RecordType = 0;     // Clear RecordType to show we're not still using it
+                    mDNSCoreResetRecord(m);
 
                     // Don't reset the state to IntialRequest as we may write that to the dynamic store
                     // and PrefPane might wrongly think that we are "Starting" instead of "Polling". If
@@ -1211,7 +1247,7 @@ mDNSexport uDNS_LLQType uDNS_recvLLQResponse(mDNS *const m, const DNSMessage *co
                     InitializeDNSMessage(&m->omsg.h, msg->h.id, ResponseFlags);
                     ackEnd = putLLQ(&m->omsg, m->omsg.data, q, &opt->u.llq);
                     if (ackEnd) mDNSSendDNSMessage(m, &m->omsg, ackEnd, mDNSInterface_Any, mDNSNULL, q->LocalSocket, srcaddr, srcport, mDNSNULL, mDNSfalse);
-                    m->rec.r.resrec.RecordType = 0;     // Clear RecordType to show we're not still using it
+                    mDNSCoreResetRecord(m);
                     debugf("uDNS_LLQ_Events: q->state == LLQ_Established msg->h.id %d q->TargetQID %d", mDNSVal16(msg->h.id), mDNSVal16(q->TargetQID));
                     *matchQuestion = q;
                     return uDNS_LLQ_Events;
@@ -1231,7 +1267,7 @@ mDNSexport uDNS_LLQType uDNS_recvLLQResponse(mDNS *const m, const DNSMessage *co
                             SetLLQTimer(m, q, &opt->u.llq);
                             q->ntries = 0;
                         }
-                        m->rec.r.resrec.RecordType = 0;     // Clear RecordType to show we're not still using it
+                        mDNSCoreResetRecord(m);
                         *matchQuestion = q;
                         return uDNS_LLQ_Ignore;
                     }
@@ -1239,7 +1275,7 @@ mDNSexport uDNS_LLQType uDNS_recvLLQResponse(mDNS *const m, const DNSMessage *co
                     {
                         LLQ_State oldstate = q->state;
                         recvSetupResponse(m, msg->h.flags.b[1] & kDNSFlag1_RC_Mask, q, &opt->u.llq);
-                        m->rec.r.resrec.RecordType = 0;     // Clear RecordType to show we're not still using it
+                        mDNSCoreResetRecord(m);
                         // We have a protocol anomaly here in the LLQ definition.
                         // Both the challenge packet from the server and the ack+answers packet have opt->u.llq.llqOp == kLLQOp_Setup.
                         // However, we need to treat them differently:
@@ -1253,11 +1289,12 @@ mDNSexport uDNS_LLQType uDNS_recvLLQResponse(mDNS *const m, const DNSMessage *co
                 }
             }
         }
-        m->rec.r.resrec.RecordType = 0;     // Clear RecordType to show we're not still using it
+        mDNSCoreResetRecord(m);
     }
     *matchQuestion = mDNSNULL;
     return uDNS_LLQ_Not;
 }
+#endif // MDNSRESPONDER_SUPPORTS(COMMON, DNS_LLQ)
 
 // Stub definition of TCPSocket_struct so we can access flags field. (Rest of TCPSocket_struct is platform-dependent.)
 struct TCPSocket_struct { mDNSIPPort port; TCPSocketFlags flags; /* ... */ };
@@ -1293,7 +1330,8 @@ mDNSlocal void tcpCallback(TCPSocket *sock, void *context, mDNSBool ConnectionEs
 
         AuthInfo =  tcpInfo->rr  ? GetAuthInfoForName(m, tcpInfo->rr->resrec.name)         : mDNSNULL;
 
-        // connection is established - send the message
+#if MDNSRESPONDER_SUPPORTS(COMMON, DNS_LLQ)
+     // connection is established - send the message
         if (q && q->LongLived && q->state == LLQ_Established)
         {
             // Lease renewal over TCP, resulting from opening a TCP connection in sendLLQRefresh
@@ -1318,7 +1356,9 @@ mDNSlocal void tcpCallback(TCPSocket *sock, void *context, mDNSBool ConnectionEs
             AuthInfo = q->AuthInfo;     // Need to add TSIG to this message
             q->ntries = 0; // Reset ntries so that tcp/tls connection failures don't affect sendChallengeResponse failures
         }
-        else if (q)
+        else
+#endif // MDNSRESPONDER_SUPPORTS(COMMON, DNS_LLQ)
+            if (q)
         {
             mDNSOpaque16 HeaderFlags = uQueryFlags;
 
@@ -1331,12 +1371,6 @@ mDNSlocal void tcpCallback(TCPSocket *sock, void *context, mDNSBool ConnectionEs
 
         err = mDNSSendDNSMessage(m, &tcpInfo->request, end, mDNSInterface_Any, sock, mDNSNULL, &tcpInfo->Addr, tcpInfo->Port, AuthInfo, mDNSfalse);
         if (err) { debugf("ERROR: tcpCallback: mDNSSendDNSMessage - %d", err); err = mStatus_UnknownErr; goto exit; }
-#if MDNSRESPONDER_SUPPORTS(APPLE, METRICS)
-        if (mDNSSameIPPort(tcpInfo->Port, UnicastDNSPort))
-        {
-            MetricsUpdateDNSQuerySize((mDNSu32)(end - (mDNSu8 *)&tcpInfo->request));
-        }
-#endif
 
         // Record time we sent this question
         if (q)
@@ -1460,7 +1494,7 @@ mDNSlocal void tcpCallback(TCPSocket *sock, void *context, mDNSBool ConnectionEs
                 if (!q || !q->LongLived || m->SleepState)
                 { *backpointer = mDNSNULL; DisposeTCPConn(tcpInfo); }
 
-            mDNSCoreReceive(m, reply, end, &Addr, Port, tls ? (mDNSAddr *)1 : mDNSNULL, srcPort, 0);
+            mDNSCoreReceive(m, reply, end, &Addr, Port, tls ? (mDNSAddr *)1 : mDNSNULL, srcPort, 0, 0);
             // USE CAUTION HERE: Invoking mDNSCoreReceive may have caused the environment to change, including canceling this operation itself
 
             mDNSPlatformMemFree(reply);
@@ -1610,6 +1644,7 @@ mDNSexport void DisposeTCPConn(struct tcpInfo_t *tcp)
     mDNSPlatformMemFree(tcp);
 }
 
+#if MDNSRESPONDER_SUPPORTS(COMMON, DNS_LLQ)
 // Lock must be held
 mDNSexport void startLLQHandshake(mDNS *m, DNSQuestion *q)
 {
@@ -1691,7 +1726,7 @@ mDNSexport void startLLQHandshake(mDNS *m, DNSQuestion *q)
         SetNextQueryTime(m, q);
     }
 }
-
+#endif // MDNSRESPONDER_SUPPORTS(COMMON, DNS_LLQ)
 
 // forward declaration so GetServiceTarget can do reverse lookup if needed
 mDNSlocal void GetStaticHostname(mDNS *m);
@@ -1746,7 +1781,7 @@ mDNSlocal const domainname *DNS_PUSH_NOTIFICATION_SERVICE_TYPE = (const domainna
 mDNSlocal mStatus GetZoneData_StartQuery(mDNS *const m, ZoneData *zd, mDNSu16 qtype);
 
 // GetZoneData_QuestionCallback is called from normal client callback context (core API calls allowed)
-mDNSlocal void GetZoneData_QuestionCallback(mDNS *const m, DNSQuestion *question, const ResourceRecord *const answer, QC_result AddRecord)
+mDNSexport void GetZoneData_QuestionCallback(mDNS *const m, DNSQuestion *question, const ResourceRecord *const answer, QC_result AddRecord)
 {
     ZoneData *zd = (ZoneData*)question->QuestionContext;
 
@@ -1754,6 +1789,9 @@ mDNSlocal void GetZoneData_QuestionCallback(mDNS *const m, DNSQuestion *question
 
     if (!AddRecord) return;                                             // Don't care about REMOVE events
     if (AddRecord == QC_addnocache && answer->rdlength == 0) return;    // Don't care about transient failure indications
+    if (AddRecord == QC_suppressed && answer->rdlength == 0) return;    // Ignore the suppression result caused by no
+                                                                        // DNS service, in which case we should not move
+                                                                        // to the next name labels.
     if (answer->rrtype != question->qtype) return;                      // Don't care about CNAMEs
 
     if (answer->rrtype == kDNSType_SOA)
@@ -1832,7 +1870,7 @@ mDNSlocal void GetZoneData_QuestionCallback(mDNS *const m, DNSQuestion *question
                 else
                 {
                     zd->ZoneDataCallback(m, mStatus_NoError, zd);
-                }                    
+                }
             }
             else
             {
@@ -1840,7 +1878,9 @@ mDNSlocal void GetZoneData_QuestionCallback(mDNS *const m, DNSQuestion *question
                 zd->Host.c[0] = 0;
                 zd->Port = zeroIPPort;
                 zd->Addr = zeroAddr;
-                zd->ZoneDataCallback(m, mStatus_NoError, zd);
+                // The response does not contain any record in the answer section, indicating that the SRV record with
+                // the corresponding name does not exist.
+                zd->ZoneDataCallback(m, mStatus_NoSuchRecord, zd);
             }
         }
     }
@@ -1953,9 +1993,7 @@ mDNSexport DomainAuthInfo *GetAuthInfoForQuestion(mDNS *m, const DNSQuestion *co
 }
 
 // ***************************************************************************
-#if COMPILER_LIKES_PRAGMA_MARK
-#pragma mark - host name and interface management
-#endif
+// MARK: - host name and interface management
 
 mDNSlocal void SendRecordRegistration(mDNS *const m, AuthRecord *rr);
 mDNSlocal void SendRecordDeregistration(mDNS *m, AuthRecord *rr);
@@ -2323,8 +2361,11 @@ mDNSlocal void UpdateOneSRVRecord(mDNS *m, AuthRecord *rr)
         }
         return;
     case regState_Unregistered:
-    default: LogMsg("UpdateOneSRVRecord: Unknown state %d for %##s", rr->state, rr->resrec.name->c);
+    case regState_Zero:
+    MDNS_COVERED_SWITCH_DEFAULT:
+        break;
     }
+    LogMsg("UpdateOneSRVRecord: Unknown state %d for %##s", rr->state, rr->resrec.name->c);
 }
 
 mDNSexport void UpdateAllSRVRecords(mDNS *m)
@@ -2417,7 +2458,7 @@ mDNSlocal void AdvertiseHostname(mDNS *m, HostnameInfo *h)
 
 mDNSlocal void HostnameCallback(mDNS *const m, AuthRecord *const rr, mStatus result)
 {
-    HostnameInfo *hi = (HostnameInfo *)rr->RecordContext;
+    HostnameInfo *hi = rr->RecordContext;
 
     if (result == mStatus_MemFree)
     {
@@ -2459,7 +2500,7 @@ mDNSlocal void HostnameCallback(mDNS *const m, AuthRecord *const rr, mStatus res
             rr->RecordContext = (void *)hi->StatusContext;
             if (hi->StatusCallback)
                 hi->StatusCallback(m, rr, result); // client may NOT make API calls here
-            rr->RecordContext = (void *)hi;
+            rr->RecordContext = hi;
         }
         return;
     }
@@ -2479,7 +2520,7 @@ mDNSlocal void HostnameCallback(mDNS *const m, AuthRecord *const rr, mStatus res
     rr->RecordContext = (void *)hi->StatusContext;
     if (hi->StatusCallback)
         hi->StatusCallback(m, rr, result); // client may NOT make API calls here
-    rr->RecordContext = (void *)hi;
+    rr->RecordContext = hi;
 }
 
 mDNSlocal void FoundStaticHostname(mDNS *const m, DNSQuestion *question, const ResourceRecord *const answer, QC_result AddRecord)
@@ -2588,10 +2629,13 @@ mDNSexport void mDNS_RemoveDynDNSHostName(mDNS *m, const domainname *fqdn)
 {
     HostnameInfo **ptr = &m->Hostnames;
 
-    LogInfo("mDNS_RemoveDynDNSHostName %##s", fqdn);
+    LogRedact(MDNS_LOG_CATEGORY_UDNS, MDNS_LOG_DEFAULT, "mDNS_RemoveDynDNSHostName " PRI_DM_NAME, DM_NAME_PARAM(fqdn));
 
     while (*ptr && !SameDomainName(fqdn, &(*ptr)->fqdn)) ptr = &(*ptr)->next;
-    if (!*ptr) LogMsg("mDNS_RemoveDynDNSHostName: no such domainname %##s", fqdn->c);
+    if (!*ptr)
+    {
+        LogRedact(MDNS_LOG_CATEGORY_UDNS, MDNS_LOG_DEFAULT, "mDNS_RemoveDynDNSHostName: no such domainname " PRI_DM_NAME, DM_NAME_PARAM(fqdn));
+    }
     else
     {
         HostnameInfo *hi = *ptr;
@@ -2604,12 +2648,12 @@ mDNSexport void mDNS_RemoveDynDNSHostName(mDNS *m, const domainname *fqdn)
         {
             if (f4)
             {
-                LogInfo("mDNS_RemoveDynDNSHostName removing v4 %##s", fqdn);
+                LogRedact(MDNS_LOG_CATEGORY_UDNS, MDNS_LOG_DEFAULT, "mDNS_RemoveDynDNSHostName removing v4 " PRI_DM_NAME, DM_NAME_PARAM(fqdn));
                 mDNS_Deregister_internal(m, &hi->arv4, mDNS_Dereg_normal);
             }
             if (f6)
             {
-                LogInfo("mDNS_RemoveDynDNSHostName removing v6 %##s", fqdn);
+                LogRedact(MDNS_LOG_CATEGORY_UDNS, MDNS_LOG_DEFAULT, "mDNS_RemoveDynDNSHostName removing v6 " PRI_DM_NAME, DM_NAME_PARAM(fqdn));
                 mDNS_Deregister_internal(m, &hi->arv6, mDNS_Dereg_normal);
             }
             // When both deregistrations complete we'll free the memory in the mStatus_MemFree callback
@@ -2634,14 +2678,11 @@ mDNSexport void mDNS_SetPrimaryInterfaceInfo(mDNS *m, const mDNSAddr *v4addr, co
 {
     mDNSBool v4Changed, v6Changed, RouterChanged;
 
-    if (m->mDNS_busy != m->mDNS_reentrancy)
-        LogMsg("mDNS_SetPrimaryInterfaceInfo: mDNS_busy (%ld) != mDNS_reentrancy (%ld)", m->mDNS_busy, m->mDNS_reentrancy);
-
-    if (v4addr && v4addr->type != mDNSAddrType_IPv4) { LogMsg("mDNS_SetPrimaryInterfaceInfo v4 address - incorrect type.  Discarding. %#a", v4addr); return; }
-    if (v6addr && v6addr->type != mDNSAddrType_IPv6) { LogMsg("mDNS_SetPrimaryInterfaceInfo v6 address - incorrect type.  Discarding. %#a", v6addr); return; }
-    if (router && router->type != mDNSAddrType_IPv4) { LogMsg("mDNS_SetPrimaryInterfaceInfo passed non-v4 router.  Discarding. %#a",        router); return; }
-
     mDNS_Lock(m);
+
+    if (v4addr && v4addr->type != mDNSAddrType_IPv4) { LogMsg("mDNS_SetPrimaryInterfaceInfo v4 address - incorrect type.  Discarding. %#a", v4addr); goto exit; }
+    if (v6addr && v6addr->type != mDNSAddrType_IPv6) { LogMsg("mDNS_SetPrimaryInterfaceInfo v6 address - incorrect type.  Discarding. %#a", v6addr); goto exit; }
+    if (router && router->type != mDNSAddrType_IPv4) { LogMsg("mDNS_SetPrimaryInterfaceInfo passed non-v4 router.  Discarding. %#a",        router); goto exit; }
 
     v4Changed     = !mDNSSameIPv4Address(m->AdvertisedV4.ip.v4, v4addr ? v4addr->ip.v4 : zerov4Addr);
     v6Changed     = !mDNSSameIPv6Address(m->AdvertisedV6.ip.v6, v6addr ? v6addr->ip.v6 : zerov6Addr);
@@ -2713,13 +2754,12 @@ mDNSexport void mDNS_SetPrimaryInterfaceInfo(mDNS *m, const mDNSAddr *v4addr, co
         m->NextSRVUpdate = NonZeroTime(m->timenow);
     }
 
+exit:
     mDNS_Unlock(m);
 }
 
 // ***************************************************************************
-#if COMPILER_LIKES_PRAGMA_MARK
-#pragma mark - Incoming Message Processing
-#endif
+// MARK: - Incoming Message Processing
 
 mDNSlocal mStatus ParseTSIGError(mDNS *const m, const DNSMessage *const msg, const mDNSu8 *const end, const domainname *const displayname)
 {
@@ -2762,11 +2802,11 @@ mDNSlocal mStatus ParseTSIGError(mDNS *const m, const DNSMessage *const msg, con
             else if (err)                    { LogMsg("%##s: unknown tsig error %d", displayname->c, err); err = mStatus_UnknownErr; }
             goto finish;
         }
-        m->rec.r.resrec.RecordType = 0;     // Clear RecordType to show we're not still using it
+        mDNSCoreResetRecord(m);
     }
 
 finish:
-    m->rec.r.resrec.RecordType = 0;     // Clear RecordType to show we're not still using it
+    mDNSCoreResetRecord(m);
     return err;
 }
 
@@ -3182,7 +3222,7 @@ mDNSlocal AuthRecord *MarkRRForSending(mDNS *const m)
 
 mDNSlocal mDNSBool SendGroupUpdates(mDNS *const m)
 {
-    mDNSOpaque16 msgid;
+    mDNSOpaque16 msgid = zeroID;
     mDNSs32 spaceleft = 0;
     mDNSs32 zoneSize, rrSize;
     mDNSu8 *oldnext; // for debugging
@@ -3630,19 +3670,12 @@ mDNSlocal void uDNS_ReceiveNATPMPPacket(mDNS *m, const mDNSInterfaceID Interface
 
     if (AddrReply->opcode == NATOp_AddrResponse)
     {
-#if APPLE_OSX_mDNSResponder
-        LogInfo("uDNS_ReceiveNATPMPPacket: AddressRequest %s error %d", AddrReply->err ? "failure" : "success", AddrReply->err);
-#endif
         if (!AddrReply->err && len < sizeof(NATAddrReply)) { LogMsg("NAT-PMP AddrResponse message too short (%d bytes)", len); return; }
         natTraversalHandleAddressReply(m, AddrReply->err, AddrReply->ExtAddr);
     }
     else if (AddrReply->opcode == NATOp_MapUDPResponse || AddrReply->opcode == NATOp_MapTCPResponse)
     {
         mDNSu8 Protocol = AddrReply->opcode & 0x7F;
-#if APPLE_OSX_mDNSResponder
-        LogInfo("uDNS_ReceiveNATPMPPacket: PortMapRequest %s %s - error %d",
-            PortMapReply->err ? "failure" : "success", (AddrReply->opcode == NATOp_MapUDPResponse) ? "UDP" : "TCP", PortMapReply->err);
-#endif
         if (!PortMapReply->err)
         {
             if (len < sizeof(NATPortMapReply)) { LogMsg("NAT-PMP PortMapReply message too short (%d bytes)", len); return; }
@@ -3827,10 +3860,6 @@ mDNSexport void uDNS_ReceiveMsg(mDNS *const m, DNSMessage *const msg, const mDNS
            msg->h.numAnswers,     msg->h.numAnswers     == 1 ? ", "   : "s,",
            msg->h.numAuthorities, msg->h.numAuthorities == 1 ? "y,  " : "ies,",
            msg->h.numAdditionals, msg->h.numAdditionals == 1 ? ""     : "s", end - msg->data);
-#if MDNSRESPONDER_SUPPORTS(APPLE, SYMPTOMS) && !MDNSRESPONDER_SUPPORTS(APPLE, QUERIER)
-    if (NumUnreachableDNSServers > 0)
-        SymptomReporterDNSServerReachable(m, srcaddr);
-#endif
 
     if (QR_OP == StdR)
     {
@@ -3842,9 +3871,6 @@ mDNSexport void uDNS_ReceiveMsg(mDNS *const m, DNSMessage *const msg, const mDNS
                 else
                 {
                     uDNS_RestartQuestionAsTCP(m, qptr, srcaddr, srcport);
-#if MDNSRESPONDER_SUPPORTS(APPLE, METRICS)
-                    qptr->metrics.dnsOverTCPState = DNSOverTCP_Truncated;
-#endif
                 }
             }
     }
@@ -3887,10 +3913,9 @@ mDNSexport void uDNS_ReceiveMsg(mDNS *const m, DNSMessage *const msg, const mDNS
 }
 
 // ***************************************************************************
-#if COMPILER_LIKES_PRAGMA_MARK
-#pragma mark - Query Routines
-#endif
+// MARK: - Query Routines
 
+#if MDNSRESPONDER_SUPPORTS(COMMON, DNS_LLQ)
 mDNSexport void sendLLQRefresh(mDNS *m, DNSQuestion *q)
 {
     mDNSu8 *end;
@@ -3899,7 +3924,8 @@ mDNSexport void sendLLQRefresh(mDNS *m, DNSQuestion *q)
     if (q->ReqLease)
         if ((q->state == LLQ_Established && q->ntries >= kLLQ_MAX_TRIES) || q->expire - m->timenow < 0)
         {
-            LogMsg("Unable to refresh LLQ %##s (%s) - will retry in %d seconds", q->qname.c, DNSTypeName(q->qtype), LLQ_POLL_INTERVAL / mDNSPlatformOneSecond);
+            LogRedact(MDNS_LOG_CATEGORY_UDNS, MDNS_LOG_DEFAULT, "Unable to refresh LLQ " PRI_DM_NAME " (" PUB_S ") - will retry in %d seconds",
+                DM_NAME_PARAM(&q->qname), DNSTypeName(q->qtype), LLQ_POLL_INTERVAL / mDNSPlatformOneSecond);
             StartLLQPolling(m,q);
             return;
         }
@@ -3912,17 +3938,23 @@ mDNSexport void sendLLQRefresh(mDNS *m, DNSQuestion *q)
 
     InitializeDNSMessage(&m->omsg.h, q->TargetQID, uQueryFlags);
     end = putLLQ(&m->omsg, m->omsg.data, q, &llq);
-    if (!end) { LogMsg("sendLLQRefresh: putLLQ failed %##s (%s)", q->qname.c, DNSTypeName(q->qtype)); return; }
+    if (!end)
+    {
+        LogRedact(MDNS_LOG_CATEGORY_UDNS, MDNS_LOG_DEFAULT, "sendLLQRefresh: putLLQ failed " PRI_DM_NAME " (" PUB_S ")", DM_NAME_PARAM(&q->qname),
+            DNSTypeName(q->qtype));
+        return;
+    }
 
     {
         mStatus err;
 
-        LogInfo("sendLLQRefresh: using existing UDP session %##s (%s)", q->qname.c, DNSTypeName(q->qtype));
+        LogRedact(MDNS_LOG_CATEGORY_UDNS, MDNS_LOG_DEFAULT, "sendLLQRefresh: using existing UDP session " PRI_DM_NAME " (" PUB_S ")", DM_NAME_PARAM(&q->qname),
+            DNSTypeName(q->qtype));
 
         err = mDNSSendDNSMessage(m, &m->omsg, end, mDNSInterface_Any, q->tcp ? q->tcp->sock : mDNSNULL, q->LocalSocket, &q->servAddr, q->servPort, mDNSNULL, mDNSfalse);
         if (err)
         {
-            LogMsg("sendLLQRefresh: mDNSSendDNSMessage%s failed: %d", q->tcp ? " (TCP)" : "", err);
+            LogRedact(MDNS_LOG_CATEGORY_UDNS, MDNS_LOG_DEFAULT, "sendLLQRefresh: mDNSSendDNSMessage" PUB_S " failed: %d", q->tcp ? " (TCP)" : "", err);
             if (q->tcp) { DisposeTCPConn(q->tcp); q->tcp = mDNSNULL; }
         }
     }
@@ -3982,42 +4014,83 @@ mDNSexport void LLQGotZoneData(mDNS *const m, mStatus err, const ZoneData *zoneI
 
     mDNS_Unlock(m);
 }
+#endif // MDNSRESPONDER_SUPPORTS(COMMON, DNS_LLQ)
 
 #if MDNSRESPONDER_SUPPORTS(COMMON, DNS_PUSH)
-mDNSexport void DNSPushNotificationGotZoneData(mDNS *const m, mStatus err, const ZoneData *zoneInfo)
+mDNSlocal mDNSBool SubscribeToDNSPushServer(mDNS *m, DNSQuestion *q,
+    DNSPushZone **const outZone, DNSPushServer **const outServer);
+
+mDNSlocal const char *DNSPushServerConnectStateToString(DNSPushServer_ConnectState state);
+
+mDNSexport void DNSPushGotZoneData(mDNS *const m, const mStatus err, const ZoneData *const zoneInfo)
 {
-    DNSQuestion *q = (DNSQuestion *)zoneInfo->ZoneDataContext;
+    DNSQuestion *const q = (DNSQuestion *)zoneInfo->ZoneDataContext;
+    const mDNSu32 requestID = q->request_id;
+    const mDNSu16 questionID = mDNSVal16(q->TargetQID);
+    const mDNSu16 subquestionID = mDNSVal16(zoneInfo->question.TargetQID);
+    mDNSBool succeeded;
     mDNS_Lock(m);
+
+    if (err != mStatus_NoError)
+    {
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_ERROR, "[R%u->Q%u->subQ%u] Failed to get the zone data - err: %d.",
+            requestID, questionID, subquestionID, err);
+        succeeded = mDNSfalse;
+        goto exit;
+    }
 
     // If we get here it means that the GetZoneData operation has completed.
     q->servAddr = zeroAddr;
     q->servPort = zeroIPPort;
-    if (!err && zoneInfo && !mDNSIPPortIsZero(zoneInfo->Port) && zoneInfo->Host.c[0])
+
+    // We should always have zone information if no error happens.
+    if (zoneInfo == mDNSNULL || mDNSIPPortIsZero(zoneInfo->Port) || zoneInfo->Host.c[0] == 0)
     {
-        q->state = LLQ_DNSPush_Connecting;
-        LogInfo("DNSPushNotificationGotZoneData %##s%%%d", &zoneInfo->Host, ntohs(zoneInfo->Port.NotAnInteger));
-        q->dnsPushServer = SubscribeToDNSPushNotificationServer(m, q);
-        if (q->dnsPushServer == mDNSNULL || (q->dnsPushServer->connectState != DNSPushServerConnectionInProgress &&
-                                             q->dnsPushServer->connectState != DNSPushServerConnected &&
-                                             q->dnsPushServer->connectState != DNSPushServerSessionEstablished))
-        {
-            goto noServer;
-        }
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_FAULT, "[R%u->Q%u->subQ%u] Invalid zoneInfo.", requestID,
+            questionID, subquestionID);
+        succeeded = mDNSfalse;
+        goto exit;
     }
-    else
+
+    // Start connecting to the DNS push server we found.
+    LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT, "[R%u->Q%u->subQ%u] Found a new DNS push server for the served zone - "
+        "server: " PRI_DM_NAME ":%d, zone: " PRI_DM_NAME ".", requestID, questionID, subquestionID,
+        DM_NAME_PARAM(&zoneInfo->Host), mDNSVal16(zoneInfo->Port), DM_NAME_PARAM(&zoneInfo->ZoneName));
+
+    q->state = LLQ_DNSPush_Connecting;
+    succeeded = SubscribeToDNSPushServer(m, q, &q->dnsPushZone, &q->dnsPushServer);
+    if (!succeeded)
     {
-    noServer:
-        q->state = LLQ_InitialRequest;
-        startLLQHandshake(m,q);
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_ERROR, "[R%u->Q%u] Failed to connect to the DNS push server.",
+            requestID, questionID);
+        goto exit;
+    }
+
+    const DNSPushServer_ConnectState state = q->dnsPushServer->connectState;
+    // Valid state checking, should never fail.
+    if (state != DNSPushServerConnectionInProgress &&
+        state != DNSPushServerConnected &&
+        state != DNSPushServerSessionEstablished)
+    {
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_FAULT, "[R%u->Q%u->PushS%u] Invalid DNS push server state - "
+            "state: " PUB_S ".", requestID, questionID, q->dnsPushServer->serial,
+            DNSPushServerConnectStateToString(state));
+        DNSPushServerCancel(q->dnsPushServer, mDNSfalse);
+        goto exit;
+    }
+
+exit:
+    if (!succeeded)
+    {
+        // If we are unable to connect to the DNS push server for some reason, fall back to LLQ poll.
+        StartLLQPolling(m, q);
     }
     mDNS_Unlock(m);
 }
 #endif
 
 // ***************************************************************************
-#if COMPILER_LIKES_PRAGMA_MARK
-#pragma mark - Dynamic Updates
-#endif
+// MARK: - Dynamic Updates
 
 // Called in normal callback context (i.e. mDNS_busy and mDNS_reentrancy are both 1)
 mDNSexport void RecordRegistrationGotZoneData(mDNS *const m, mStatus err, const ZoneData *zoneData)
@@ -4027,14 +4100,13 @@ mDNSexport void RecordRegistrationGotZoneData(mDNS *const m, mStatus err, const 
     int c1, c2;
 
     if (!zoneData) { LogMsg("ERROR: RecordRegistrationGotZoneData invoked with NULL result and no error"); return; }
-    
+
     newRR = (AuthRecord*)zoneData->ZoneDataContext;
 
     if (newRR->nta != zoneData)
         LogMsg("RecordRegistrationGotZoneData: nta (%p) != zoneData (%p)  %##s (%s)", newRR->nta, zoneData, newRR->resrec.name->c, DNSTypeName(newRR->resrec.rrtype));
 
-    if (m->mDNS_busy != m->mDNS_reentrancy)
-        LogMsg("RecordRegistrationGotZoneData: mDNS_busy (%ld) != mDNS_reentrancy (%ld)", m->mDNS_busy, m->mDNS_reentrancy);
+    mDNS_VerifyLockState("Check Lock", mDNSfalse, m->mDNS_busy, m->mDNS_reentrancy, __func__, __LINE__);
 
     // make sure record is still in list (!!!)
     for (ptr = m->ResourceRecords; ptr; ptr = ptr->next) if (ptr == newRR) break;
@@ -4230,7 +4302,8 @@ mDNSexport mStatus uDNS_DeregisterRecord(mDNS *const m, AuthRecord *const rr)
 {
     DomainAuthInfo *info;
 
-    LogInfo("uDNS_DeregisterRecord: Resource Record %s, state %d", ARDisplayString(m, rr), rr->state);
+    LogRedact(MDNS_LOG_CATEGORY_UDNS, MDNS_LOG_DEFAULT,
+        "uDNS_DeregisterRecord: Resource Record " PRI_S ", state %u", ARDisplayString(m, rr), rr->state);
 
     switch (rr->state)
     {
@@ -4239,6 +4312,7 @@ mDNSexport mStatus uDNS_DeregisterRecord(mDNS *const m, AuthRecord *const rr)
     case regState_UpdatePending:
     case regState_Registered: break;
     case regState_DeregPending: break;
+    MDNS_COVERED_SWITCH_DEFAULT: break;
 
     case regState_NATError:
     case regState_NATMap:
@@ -4249,8 +4323,9 @@ mDNSexport mStatus uDNS_DeregisterRecord(mDNS *const m, AuthRecord *const rr)
     case regState_NoTarget:
     case regState_Unregistered:
     case regState_Zero:
-    default:
-        LogInfo("uDNS_DeregisterRecord: State %d for %##s type %s", rr->state, rr->resrec.name->c, DNSTypeName(rr->resrec.rrtype));
+        LogRedact(MDNS_LOG_CATEGORY_UDNS, MDNS_LOG_DEFAULT,
+            "uDNS_DeregisterRecord: State %u for " PRI_DM_NAME " type " PUB_S,
+            rr->state, DM_NAME_PARAM(rr->resrec.name), DNSTypeName(rr->resrec.rrtype));
         // This function may be called during sleep when there are no sleep proxy servers
         if (rr->resrec.RecordType == kDNSRecordTypeDeregistering) CompleteDeregistration(m, rr);
         return mStatus_NoError;
@@ -4274,21 +4349,21 @@ mDNSexport mStatus uDNS_DeregisterRecord(mDNS *const m, AuthRecord *const rr)
     {
         if (rr->InFlightRData != rr->resrec.rdata)
         {
-            LogInfo("uDNS_DeregisterRecord: Freeing InFlightRData for %s", ARDisplayString(m, rr));
+            LogRedact(MDNS_LOG_CATEGORY_UDNS, MDNS_LOG_DEFAULT, "uDNS_DeregisterRecord: Freeing InFlightRData for " PRI_S, ARDisplayString(m, rr));
             rr->UpdateCallback(m, rr, rr->InFlightRData, rr->InFlightRDLen);
             rr->InFlightRData = mDNSNULL;
         }
         else
-            LogInfo("uDNS_DeregisterRecord: InFlightRData same as rdata for %s", ARDisplayString(m, rr));
+            LogRedact(MDNS_LOG_CATEGORY_UDNS, MDNS_LOG_DEFAULT, "uDNS_DeregisterRecord: InFlightRData same as rdata for " PRI_S, ARDisplayString(m, rr));
     }
 
     if (rr->QueuedRData && rr->UpdateCallback)
     {
         if (rr->QueuedRData == rr->resrec.rdata)
-            LogMsg("uDNS_DeregisterRecord: ERROR!! QueuedRData same as rdata for %s", ARDisplayString(m, rr));
+            LogRedact(MDNS_LOG_CATEGORY_UDNS, MDNS_LOG_DEFAULT, "uDNS_DeregisterRecord: ERROR!! QueuedRData same as rdata for " PRI_S, ARDisplayString(m, rr));
         else
         {
-            LogInfo("uDNS_DeregisterRecord: Freeing QueuedRData for %s", ARDisplayString(m, rr));
+            LogRedact(MDNS_LOG_CATEGORY_UDNS, MDNS_LOG_DEFAULT, "uDNS_DeregisterRecord: Freeing QueuedRData for " PRI_S, ARDisplayString(m, rr));
             rr->UpdateCallback(m, rr, rr->QueuedRData, rr->QueuedRDLen);
             rr->QueuedRData = mDNSNULL;
         }
@@ -4315,15 +4390,22 @@ mDNSexport mStatus uDNS_DeregisterRecord(mDNS *const m, AuthRecord *const rr)
         {
             if (AuthRecord_uDNS(rr) && mDNSSameOpaque16(anchorRR->updateid, rr->updateid) && anchorRR->tcp)
             {
-                LogInfo("uDNS_DeregisterRecord: Found Anchor RR %s terminated", ARDisplayString(m, anchorRR));
+                LogRedact(MDNS_LOG_CATEGORY_UDNS, MDNS_LOG_DEFAULT, "uDNS_DeregisterRecord: Found Anchor RR " PRI_S " terminated", ARDisplayString(m, anchorRR));
                 if (found)
-                    LogMsg("uDNS_DeregisterRecord: ERROR: Another anchorRR %s found", ARDisplayString(m, anchorRR));
+                {
+                    LogRedact(MDNS_LOG_CATEGORY_UDNS, MDNS_LOG_DEFAULT, "uDNS_DeregisterRecord: ERROR: Another anchorRR " PRI_S " found",
+                        ARDisplayString(m, anchorRR));
+                }
                 DisposeTCPConn(anchorRR->tcp);
                 anchorRR->tcp = mDNSNULL;
                 found = mDNStrue;
             }
         }
-        if (!found) LogInfo("uDNSDeregisterRecord: Cannot find the anchor Resource Record for %s, not an error", ARDisplayString(m, rr));
+        if (!found)
+        {
+            LogRedact(MDNS_LOG_CATEGORY_UDNS, MDNS_LOG_DEFAULT, "uDNSDeregisterRecord: Cannot find the anchor Resource Record for " PRI_S ", not an error",
+                ARDisplayString(m, rr));
+        }
     }
 
     // Retry logic for deregistration should be no different from sending registration the first time.
@@ -4393,12 +4475,15 @@ mDNSexport mStatus uDNS_UpdateRecord(mDNS *m, AuthRecord *rr)
         SetNextuDNSEvent(m, rr);
         return mStatus_NoError;
 
+    case regState_Zero:
     case regState_NATError:
         LogMsg("ERROR: uDNS_UpdateRecord called for record %##s with bad state regState_NATError", rr->resrec.name->c);
         return mStatus_UnknownErr;      // states for service records only
 
-    default: LogMsg("uDNS_UpdateRecord: Unknown state %d for %##s", rr->state, rr->resrec.name->c);
+    MDNS_COVERED_SWITCH_DEFAULT:
+        break;
     }
+    LogMsg("uDNS_UpdateRecord: Unknown state %d for %##s", rr->state, rr->resrec.name->c);
 
 unreg_error:
     LogMsg("uDNS_UpdateRecord: Requested update of record %##s type %d, in erroneous state %d",
@@ -4407,75 +4492,157 @@ unreg_error:
 }
 
 // ***************************************************************************
-#if COMPILER_LIKES_PRAGMA_MARK
-#pragma mark - Periodic Execution Routines
+// MARK: - Periodic Execution Routines
+
+
+mDNSlocal const char *LLQStateToString(LLQ_State state);
+
+mDNSlocal void uDNS_HandleLLQState(mDNS *const NONNULL m, DNSQuestion *const NONNULL q)
+{
+    const LLQ_State prevState = q->state;
+    mDNSBool fallBackToLLQPoll = mDNSfalse;
+
+#if !MDNSRESPONDER_SUPPORTS(COMMON, DNS_LLQ)
+    (void)m;  // Only used for LLQ
 #endif
 
-mDNSlocal void uDNS_HandleLLQState(mDNS *const m, DNSQuestion *q)
-{
-    LogMsg("->uDNS_HandleLLQState: %##s %d", &q->qname, q->state);
-    switch(q->state)
+    switch (prevState)
     {
-    case LLQ_Init:
-        // If DNS Push isn't supported, LLQ_Init falls through to LLQ_InitialRequest.
+        case LLQ_Init:
+            // If DNS Push isn't supported, LLQ_Init falls through to LLQ_InitialRequest.
 #if MDNSRESPONDER_SUPPORTS(COMMON, DNS_PUSH)
-        // First attempt to use DNS Push Notification.
-        DiscoverDNSPushNotificationServer(m, q);
-        break;
-
-    case LLQ_DNSPush_ServerDiscovery:
-    case LLQ_DNSPush_Connecting:
-    case LLQ_DNSPush_Established:
-        // Sanity check the server state to see if it matches.   If we find that we aren't connected, when
-        // we think we should be, change our state.
-        if (q->dnsPushServer == NULL)
-        {
-            q->state = LLQ_Init;
-            q->ThisQInterval = 0;
-            q->LastQTime = m->timenow;
-            SetNextQueryTime(m, q);
-        }
-        else
-        {
-            switch(q->dnsPushServer->connectState)
-            {
-            case DNSPushServerDisconnected:
-            case DNSPushServerConnectFailed:
-            case DNSPushServerNoDNSPush:
-                LogMsg("uDNS_HandleLLQState: %##s, server state %d doesn't match question state %d",
-                       &q->dnsPushServer->serverName, q->state, q->dnsPushServer->connectState);
-                q->state = LLQ_Poll;
-                q->ThisQInterval = (mDNSPlatformOneSecond * 5);
-                q->LastQTime     = m->timenow;
-                SetNextQueryTime(m, q);
-                break;
-            case DNSPushServerSessionEstablished:
-                LogMsg("uDNS_HandleLLQState: %##s, server connection established but question state is %d",
-                       &q->dnsPushServer->serverName, q->state);
-                q->state = LLQ_DNSPush_Established;
-                q->ThisQInterval = 0;
-                q->LastQTime     = m->timenow;
-                SetNextQueryTime(m, q);
-                break;
-                
-            case DNSPushServerConnectionInProgress:
-            case DNSPushServerConnected:
-                break;
-            }
-        }
-        break;
-#else
-            // Silence warnings; these are never reached without DNS Push
+            // First attempt to use DNS Push.
+            DiscoverDNSPushServer(m, q);
+            break;
         case LLQ_DNSPush_ServerDiscovery:
+            // If mDNResponder is still looking for the available DNS push server, the question should not have a DNS
+            // push server assigned.
+            if (q->dnsPushServer != mDNSNULL)
+            {
+                LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_FAULT,
+                    "[Q%u->PushS%u] Already have a DNS push server while DNS push server discovery is in progress - "
+                    "qname: " PRI_DM_NAME ", qtype: " PUB_S ", server state: " PUB_S ".", mDNSVal16(q->TargetQID),
+                    q->dnsPushServer->serial, DM_NAME_PARAM(&q->qname), DNSTypeName(q->qtype),
+                    DNSPushServerConnectStateToString(q->dnsPushServer->connectState));
+                // This is an invalid case. It means the DNS push server assigned to this question is not valid.
+                // Therefore, the question should undo all the operation related to this DNS push server, and fall back
+                // to LLQ poll.
+                UnsubscribeQuestionFromDNSPushServer(m, q, mDNSfalse);
+                fallBackToLLQPoll = mDNStrue;
+            }
+            break;
         case LLQ_DNSPush_Connecting:
+            // If mDNSResponder is in the middle of connecting to the DNS push server, then it should already have
+            // a DNS push server assigned.
+            if (q->dnsPushServer == mDNSNULL)
+            {
+                LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_FAULT,
+                    "[Q%u] Have no DNS push server assigned while the connection to the DNS push server is in progress - "
+                    "qname: " PRI_DM_NAME ", qtype: " PUB_S ".", mDNSVal16(q->TargetQID), DM_NAME_PARAM(&q->qname),
+                    DNSTypeName(q->qtype));
+                // This is an invalid case. It means the question is in a bad state where it has no DNS push server
+                // assigned but it thought it has. Therefore, the question should fall back to LLQ poll.
+                if (q->dnsPushZone != mDNSNULL)
+                {
+                    DNS_PUSH_RELEASE(q->dnsPushZone, DNSPushZoneFinalize);
+                    q->dnsPushZone = mDNSNULL;
+                }
+                fallBackToLLQPoll = mDNStrue;
+            }
+            else if (q->dnsPushServer->connectState != DNSPushServerConnectionInProgress &&
+                     q->dnsPushServer->connectState != DNSPushServerConnected &&
+                     q->dnsPushServer->connectState != DNSPushServerSessionEstablished)
+            {
+                LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_FAULT,
+                    "[Q%u->PushS%u] Question state is LLQ_DNSPush_Connecting but the corresponding DNS push server is not in the right state - "
+                    "qname: " PRI_DM_NAME ", qtype: " PUB_S ", server state: " PUB_S ".", mDNSVal16(q->TargetQID),
+                    q->dnsPushServer->serial, DM_NAME_PARAM(&q->qname), DNSTypeName(q->qtype),
+                    DNSPushServerConnectStateToString(q->dnsPushServer->connectState));
+                // This is an invalid case. It means the question's state and the DNS push server's state do not match.
+                // In which case, the question should fall back to LLQ poll.
+                UnsubscribeQuestionFromDNSPushServer(m, q, mDNSfalse);
+                fallBackToLLQPoll = mDNStrue;
+            }
+            break;
         case LLQ_DNSPush_Established:
+            // If the question state indicates that the session has been established, then the question must have
+            // a DNS push server assigned.
+            if (q->dnsPushServer != mDNSNULL)
+            {
+                if (q->dnsPushServer->connectState != DNSPushServerSessionEstablished)
+                {
+                    LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_FAULT,
+                        "[Q%u->PushS%u] server state does not match question state - "
+                        ", qname: " PRI_DM_NAME ", question state: " PUB_S ", server state: " PUB_S ".",
+                        mDNSVal16(q->TargetQID), q->dnsPushServer->serial, DM_NAME_PARAM(&q->qname),
+                        LLQStateToString(q->state), DNSPushServerConnectStateToString(q->dnsPushServer->connectState));
+                    // This is an invalid case. It means the question's state and the DNS push server's state do not match.
+                    // In which case, the question should fall back to LLQ poll.
+                    UnsubscribeQuestionFromDNSPushServer(m, q, mDNSfalse);
+                    fallBackToLLQPoll = mDNStrue;
+                }
+            }
+            else
+            {
+                LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_FAULT,
+                    "[Q%u] DNS push session is established but the question does not have DNS push server assigned - "
+                    "qname: " PRI_DM_NAME ", qtype: " PUB_S ".", mDNSVal16(q->TargetQID), DM_NAME_PARAM(&q->qname),
+                    DNSTypeName(q->qtype));
+                // This is an invalid case. It means that the question is in a bad state. Therefore the question should
+                // fall back to LLQ poll.
+                if (q->dnsPushZone != mDNSNULL)
+                {
+                    DNS_PUSH_RELEASE(q->dnsPushZone, DNSPushZoneFinalize);
+                    q->dnsPushZone = mDNSNULL;
+                }
+                fallBackToLLQPoll = mDNStrue;
+            }
+            break;
 #endif // MDNSRESPONDER_SUPPORTS(COMMON, DNS_PUSH)
+#if MDNSRESPONDER_SUPPORTS(COMMON, DNS_LLQ)
         case LLQ_InitialRequest:   startLLQHandshake(m, q); break;
         case LLQ_SecondaryRequest: sendChallengeResponse(m, q, mDNSNULL); break;
         case LLQ_Established:      sendLLQRefresh(m, q); break;
         case LLQ_Poll:             break;       // Do nothing (handled below)
+        case LLQ_Invalid:          break;
+#else
+        case LLQ_InitialRequest:   // Fall through to poll
+        case LLQ_SecondaryRequest: // Fall through to poll
+        case LLQ_Established:      // Fall through to poll
+        case LLQ_Poll:
+            fallBackToLLQPoll = mDNStrue;
+            break;
+        case LLQ_Invalid:          break;
+#endif // MDNSRESPONDER_SUPPORTS(COMMON, DNS_LLQ)
+#if !MDNSRESPONDER_SUPPORTS(COMMON, DNS_PUSH)
+        // These are never reached without DNS Push support.
+        case LLQ_DNSPush_ServerDiscovery:
+        case LLQ_DNSPush_Connecting:
+        case LLQ_DNSPush_Established:
+            LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_FAULT,
+                "[Q%u] Question is in DNS push state but DNS push is not supported - "
+                "qname: " PRI_DM_NAME ", qtype: " PUB_S ".", mDNSVal16(q->TargetQID), DM_NAME_PARAM(&q->qname),
+                DNSTypeName(q->qtype));
+            break;
+#endif // !MDNSRESPONDER_SUPPORTS(COMMON, DNS_PUSH)
     }
-    LogMsg("<-uDNS_HandleLLQState: %##s %d %d", &q->qname, q->state);
+
+    if (fallBackToLLQPoll)
+    {
+        StartLLQPolling(m, q);
+    }
+
+#if MDNSRESPONDER_SUPPORTS(COMMON, DNS_PUSH)
+    LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT, "[R%u->Q%u->PushS%u] LLQ_State changes - "
+        "from: " PUB_S ", to: " PUB_S ", qname: " PRI_DM_NAME ", qtype: " PUB_S ".", q->request_id,
+        mDNSVal16(q->TargetQID), q->dnsPushServer != mDNSNULL ? q->dnsPushServer->serial : DNS_PUSH_SERVER_INVALID_SERIAL,
+        LLQStateToString(prevState), LLQStateToString(q->state), DM_NAME_PARAM(&q->qname), DNSTypeName(q->qtype));
+#else
+    LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT, "[R%u->Q%u] LLQ_State changes - "
+        "from: " PUB_S ", to: " PUB_S ", qname: " PRI_DM_NAME ", qtype: " PUB_S ".", q->request_id,
+        mDNSVal16(q->TargetQID), LLQStateToString(prevState), LLQStateToString(q->state), DM_NAME_PARAM(&q->qname),
+        DNSTypeName(q->qtype));
+#endif
 }
 
 // The question to be checked is not passed in as an explicit parameter;
@@ -4488,11 +4655,24 @@ mDNSlocal void uDNS_CheckCurrentQuestion(mDNS *const m)
     if (q->LongLived)
     {
         uDNS_HandleLLQState(m,q);
+#if MDNSRESPONDER_SUPPORTS(COMMON, DNS_PUSH)
+        // If the question is doing DNS push, then we do not give it to the querier to send the regular unicast query,
+        // until the DNS push fails.
+        if (DNS_PUSH_IN_PROGRESS(q->state))
+        {
+            if (!q->LongLived)
+            {
+                LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_FAULT,
+                    "[Q%u] DNS Push is active for this question, but the question is not long-lived - "
+                    "qname: " PRI_DM_NAME ", qtype: " PUB_S ".", mDNSVal16(q->TargetQID), DM_NAME_PARAM(&q->qname),
+                    DNSTypeName(q->qtype));
+            }
+            q->LastQTime = m->timenow;
+            return;
+        }
+#endif // MDNSRESPONDER_SUPPORTS(COMMON, DNS_PUSH)
     }
 
-#if MDNSRESPONDER_SUPPORTS(APPLE, QUERIER)
-    Querier_HandleUnicastQuestion(q);
-#else
     // We repeat the check above (rather than just making this the "else" case) because startLLQHandshake can change q->state to LLQ_Poll
     if (!(q->LongLived && q->state != LLQ_Poll))
     {
@@ -4501,14 +4681,11 @@ mDNSlocal void uDNS_CheckCurrentQuestion(mDNS *const m)
             DNSServer *orig = q->qDNSServer;
             if (orig)
             {
-                LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_INFO,
+                LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT,
                           "[R%u->Q%u] uDNS_CheckCurrentQuestion: Sent %d unanswered queries for " PRI_DM_NAME " (" PUB_S ") to " PRI_IP_ADDR ":%d (" PRI_DM_NAME ")",
                           q->request_id, mDNSVal16(q->TargetQID), q->unansweredQueries, DM_NAME_PARAM(&q->qname), DNSTypeName(q->qtype), &orig->addr, mDNSVal16(orig->port), DM_NAME_PARAM(&orig->domain));
             }
 
-#if MDNSRESPONDER_SUPPORTS(APPLE, SYMPTOMS)
-            SymptomReporterDNSServerUnreachable(orig);
-#endif
             PenalizeDNSServer(m, q, zeroID);
             q->noServerResponse = 1;
         }
@@ -4536,7 +4713,7 @@ mDNSlocal void uDNS_CheckCurrentQuestion(mDNS *const m)
             new = GetServerForQuestion(m, q);
             if (new)
             {
-                LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_INFO,
+                LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT,
                           "[R%u->Q%u] uDNS_checkCurrentQuestion: Retrying question %p " PRI_DM_NAME " (" PUB_S ") DNS Server " PRI_IP_ADDR ":%d ThisQInterval %d",
                           q->request_id, mDNSVal16(q->TargetQID), q, DM_NAME_PARAM(&q->qname), DNSTypeName(q->qtype), new ? &new->addr : mDNSNULL, mDNSVal16(new ? new->port : zeroIPPort), q->ThisQInterval);
                 DNSServerChangeForQuestion(m, q, new);
@@ -4558,17 +4735,6 @@ mDNSlocal void uDNS_CheckCurrentQuestion(mDNS *const m)
                 debugf("uDNS_CheckCurrentQuestion sending %p %##s (%s) %#a:%d UnansweredQueries %d",
                        q, q->qname.c, DNSTypeName(q->qtype),
                        q->qDNSServer ? &q->qDNSServer->addr : mDNSNULL, mDNSVal16(q->qDNSServer ? q->qDNSServer->port : zeroIPPort), q->unansweredQueries);
-#if APPLE_OSX_mDNSResponder
-                // When a DNS proxy network extension initiates the close of a UDP flow (this usually happens when a DNS
-                // proxy gets disabled or crashes), mDNSResponder's corresponding UDP socket will be marked with the
-                // SS_CANTRCVMORE state flag. Reading from such a socket is no longer possible, so close the current
-                // socket pair so that we can create a new pair.
-                if (q->LocalSocket && mDNSPlatformUDPSocketEncounteredEOF(q->LocalSocket))
-                {
-                    mDNSPlatformUDPClose(q->LocalSocket);
-                    q->LocalSocket = mDNSNULL;
-                }
-#endif
                 if (!q->LocalSocket)
                 {
                     q->LocalSocket = mDNSPlatformUDPSocket(zeroIPPort);
@@ -4583,21 +4749,6 @@ mDNSlocal void uDNS_CheckCurrentQuestion(mDNS *const m)
                 {
                     err = mDNSSendDNSMessage(m, &m->omsg, end, q->qDNSServer->interface, mDNSNULL, q->LocalSocket, &q->qDNSServer->addr, q->qDNSServer->port, mDNSNULL, q->UseBackgroundTraffic);
 
-#if MDNSRESPONDER_SUPPORTS(APPLE, METRICS)
-                    if (!err)
-                    {
-                        MetricsUpdateDNSQuerySize((mDNSu32)(end - (mDNSu8 *)&m->omsg));
-                        if (q->metrics.answered)
-                        {
-                            q->metrics.querySendCount = 0;
-                            q->metrics.answered       = mDNSfalse;
-                        }
-                        if (q->metrics.querySendCount++ == 0)
-                        {
-                            q->metrics.firstQueryTime = NonZeroTime(m->timenow);
-                        }
-                    }
-#endif
 				}
             }
 
@@ -4605,7 +4756,7 @@ mDNSlocal void uDNS_CheckCurrentQuestion(mDNS *const m)
             {
                 DNSServer *newServer;
 
-                LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_INFO,
+                LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT,
                           "[R%u->Q%u] uDNS_CheckCurrentQuestion: host unreachable error for DNS server " PRI_IP_ADDR " for question [%p] " PRI_DM_NAME " (" PUB_S ")",
                           q->request_id, mDNSVal16(q->TargetQID), &q->qDNSServer->addr, q, DM_NAME_PARAM(&q->qname), DNSTypeName(q->qtype));
 
@@ -4623,7 +4774,7 @@ mDNSlocal void uDNS_CheckCurrentQuestion(mDNS *const m)
                 }
                 if (newServer)
                 {
-                    LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_INFO,
+                    LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT,
                               "[R%u->Q%u] uDNS_checkCurrentQuestion: Retrying question %p " PRI_DM_NAME " (" PUB_S ") DNS Server " PRI_IP_ADDR ":%u ThisQInterval %d",
                               q->request_id, mDNSVal16(q->TargetQID), q, DM_NAME_PARAM(&q->qname), DNSTypeName(q->qtype),
                               newServer ? &newServer->addr : mDNSNULL, mDNSVal16(newServer ? newServer->port : zeroIPPort), q->ThisQInterval);
@@ -4694,7 +4845,7 @@ mDNSlocal void uDNS_CheckCurrentQuestion(mDNS *const m)
                 SetValidDNSServers(m, q);
                 if (mDNSOpaque128IsZero(&q->validDNSServers))
                 {
-                    LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_INFO,
+                    LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT,
                               "[R%u->Q%u] uDNS_CheckCurrentQuestion: no DNS server for " PRI_DM_NAME " (" PUB_S ")",
                               q->request_id, mDNSVal16(q->TargetQID), DM_NAME_PARAM(&q->qname), DNSTypeName(q->qtype));
                     q->ThisQInterval = 0;
@@ -4713,7 +4864,7 @@ mDNSlocal void uDNS_CheckCurrentQuestion(mDNS *const m)
                     q->qDNSServer = GetServerForQuestion(m, q);
                     for (qptr = q->next ; qptr; qptr = qptr->next)
                         if (qptr->DuplicateOf == q) { qptr->validDNSServers = q->validDNSServers; qptr->qDNSServer = q->qDNSServer; }
-                    LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_INFO,
+                    LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT,
                               "[R%u->Q%u] uDNS_checkCurrentQuestion: Tried all DNS servers, retry question %p SuppressUnusable %d " PRI_DM_NAME " (" PUB_S ") with DNS Server " PRI_IP_ADDR ":%d after 60 seconds, ThisQInterval %d",
                               q->request_id, mDNSVal16(q->TargetQID), q, q->SuppressUnusable, DM_NAME_PARAM(&q->qname), DNSTypeName(q->qtype),
                               q->qDNSServer ? &q->qDNSServer->addr : mDNSNULL, mDNSVal16(q->qDNSServer ? q->qDNSServer->port : zeroIPPort), q->ThisQInterval);
@@ -4722,7 +4873,7 @@ mDNSlocal void uDNS_CheckCurrentQuestion(mDNS *const m)
             else
             {
                 q->ThisQInterval = 0;
-                LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_INFO,
+                LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT,
                           "[R%u->Q%u] uDNS_CheckCurrentQuestion DNS server " PRI_IP_ADDR ":%d for " PRI_DM_NAME " is disabled",
                           q->request_id, mDNSVal16(q->TargetQID), &q->qDNSServer->addr, mDNSVal16(q->qDNSServer->port), DM_NAME_PARAM(&q->qname));
             }
@@ -4733,7 +4884,7 @@ mDNSlocal void uDNS_CheckCurrentQuestion(mDNS *const m)
                 {
                     if (SameNameCacheRecordAnswersQuestion(cr, q))
                     {
-                        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_INFO,
+                        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT,
                                   "[R%u->Q%u] uDNS_CheckCurrentQuestion: Purged resourcerecord " PRI_S,
                                   q->request_id, mDNSVal16(q->TargetQID), CRDisplayString(m, cr));
                         mDNS_PurgeCacheResourceRecord(m, cr);
@@ -4743,21 +4894,20 @@ mDNSlocal void uDNS_CheckCurrentQuestion(mDNS *const m)
             // For some of the WAB queries that we generate form within the mDNSResponder, most of the home routers
             // don't understand and return ServFail/NXDomain. In those cases, we don't want to try too often. We try
             // every fifteen minutes in that case
-            MakeNegativeCacheRecord(m, &m->rec.r, &q->qname, q->qnamehash, q->qtype, q->qclass, (DomainEnumQuery(&q->qname) ? 60 * 15 : 60), mDNSInterface_Any, q->qDNSServer);
             q->unansweredQueries = 0;
-            if (!mDNSOpaque16IsZero(q->responseFlags))
-                m->rec.r.responseFlags = q->responseFlags;
+            const mDNSOpaque16 responseFlags = !mDNSOpaque16IsZero(q->responseFlags) ? q->responseFlags : ResponseFlags;
+            MakeNegativeCacheRecordForQuestion(m, &m->rec.r, q, (DomainEnumQuery(&q->qname) ? 60 * 15 : 60),
+                mDNSInterface_Any, responseFlags);
             // We're already using the m->CurrentQuestion pointer, so CacheRecordAdd can't use it to walk the question list.
             // To solve this problem we set cr->DelayDelivery to a nonzero value (which happens to be 'now') so that we
             // momentarily defer generating answer callbacks until mDNS_Execute time.
             CreateNewCacheEntry(m, slot, cg, NonZeroTime(m->timenow), mDNStrue, mDNSNULL);
             ScheduleNextCacheCheckTime(m, slot, NonZeroTime(m->timenow));
             m->rec.r.responseFlags = zeroID;
-            m->rec.r.resrec.RecordType = 0;     // Clear RecordType to show we're not still using it
+            mDNSCoreResetRecord(m);
             // MUST NOT touch m->CurrentQuestion (or q) after this -- client callback could have deleted it
         }
     }
-#endif // MDNSRESPONDER_SUPPORTS(APPLE, QUERIER)
 }
 
 mDNSexport void CheckNATMappings(mDNS *m)
@@ -4951,9 +5101,7 @@ mDNSlocal mDNSs32 CheckRecordUpdates(mDNS *m)
 mDNSexport void uDNS_Tasks(mDNS *const m)
 {
     mDNSs32 nexte;
-#if !MDNSRESPONDER_SUPPORTS(APPLE, QUERIER)
     DNSServer *d;
-#endif
 
     m->NextuDNSEvent = m->timenow + FutureTime;
 
@@ -4961,13 +5109,12 @@ mDNSexport void uDNS_Tasks(mDNS *const m)
     if (m->NextuDNSEvent - nexte > 0)
         m->NextuDNSEvent = nexte;
 
-#if !MDNSRESPONDER_SUPPORTS(APPLE, QUERIER)
     for (d = m->DNSServers; d; d=d->next)
         if (d->penaltyTime)
         {
             if (m->timenow - d->penaltyTime >= 0)
             {
-                LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_INFO,
+                LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT,
                           "DNS server " PRI_IP_ADDR ":%d out of penalty box", &d->addr, mDNSVal16(d->port));
                 d->penaltyTime = 0;
             }
@@ -4975,7 +5122,6 @@ mDNSexport void uDNS_Tasks(mDNS *const m)
             if (m->NextuDNSEvent - d->penaltyTime > 0)
                 m->NextuDNSEvent = d->penaltyTime;
         }
-#endif
 
     if (m->CurrentQuestion)
     {
@@ -5004,9 +5150,7 @@ mDNSexport void uDNS_Tasks(mDNS *const m)
 }
 
 // ***************************************************************************
-#if COMPILER_LIKES_PRAGMA_MARK
-#pragma mark - Startup, Shutdown, and Sleep
-#endif
+// MARK: - Startup, Shutdown, and Sleep
 
 mDNSexport void SleepRecordRegistrations(mDNS *m)
 {
@@ -5058,7 +5202,9 @@ mDNSexport void mDNS_AddSearchDomain(const domainname *const domain, mDNSInterfa
         {
             // If domain is already in list, and marked for deletion, unmark the delete
             // Be careful not to touch the other flags that may be present
-            LogInfo("mDNS_AddSearchDomain already in list %##s", domain->c);
+            LogRedact(MDNS_LOG_CATEGORY_STATE, MDNS_LOG_DEFAULT,
+                "mDNS_AddSearchDomain: domain already in list -- search domain: " PRI_DM_NAME,
+                DM_NAME_PARAM_NONNULL(domain));
             if ((*p)->flag & SLE_DELETE) (*p)->flag &= ~SLE_DELETE;
             tmp = *p;
             *p = tmp->next;
@@ -5075,11 +5221,17 @@ mDNSexport void mDNS_AddSearchDomain(const domainname *const domain, mDNSInterfa
     {
         // if domain not in list, add to list, mark as add (1)
         *p = (SearchListElem *) mDNSPlatformMemAllocateClear(sizeof(**p));
-        if (!*p) { LogMsg("ERROR: mDNS_AddSearchDomain - malloc"); return; }
+        if (!*p)
+        {
+            LogRedact(MDNS_LOG_CATEGORY_STATE, MDNS_LOG_ERROR, "ERROR: mDNS_AddSearchDomain - malloc");
+            return;
+        }
         AssignDomainName(&(*p)->domain, domain);
         (*p)->next = mDNSNULL;
         (*p)->InterfaceID = InterfaceID;
-        LogInfo("mDNS_AddSearchDomain created new %##s, InterfaceID %p", domain->c, InterfaceID);
+        LogRedact(MDNS_LOG_CATEGORY_STATE, MDNS_LOG_DEFAULT,
+            "mDNS_AddSearchDomain: new search domain added -- search domain: " PRI_DM_NAME ", InterfaceID %p",
+            DM_NAME_PARAM_NONNULL(domain), InterfaceID);
     }
 }
 
@@ -5142,37 +5294,6 @@ mDNSlocal void FoundDomain(mDNS *const m, DNSQuestion *question, const ResourceR
     }
 }
 
-#if APPLE_OSX_mDNSResponder && MACOSX_MDNS_MALLOC_DEBUGGING
-mDNSexport void udns_validatelists(void *const v)
-{
-    mDNS *const m = v;
-
-    NATTraversalInfo *n;
-    for (n = m->NATTraversals; n; n=n->next)
-        if (n->next == (NATTraversalInfo *)~0 || n->clientCallback == (NATTraversalClientCallback) ~0)
-            LogMemCorruption("m->NATTraversals: %p is garbage", n);
-
-    DNSServer *d;
-    for (d = m->DNSServers; d; d=d->next)
-        if (d->next == (DNSServer *)~0)
-            LogMemCorruption("m->DNSServers: %p is garbage", d);
-
-    DomainAuthInfo *info;
-    for (info = m->AuthInfoList; info; info = info->next)
-        if (info->next == (DomainAuthInfo *)~0)
-            LogMemCorruption("m->AuthInfoList: %p is garbage", info);
-
-    HostnameInfo *hi;
-    for (hi = m->Hostnames; hi; hi = hi->next)
-        if (hi->next == (HostnameInfo *)~0 || hi->StatusCallback == (mDNSRecordCallback*)~0)
-            LogMemCorruption("m->Hostnames: %p is garbage", n);
-
-    SearchListElem *ptr;
-    for (ptr = SearchList; ptr; ptr = ptr->next)
-        if (ptr->next == (SearchListElem *)~0 || ptr->AuthRecs == (void*)~0)
-            LogMemCorruption("SearchList: %p is garbage (%X)", ptr, ptr->AuthRecs);
-}
-#endif
 
 // This should probably move to the UDS daemon -- the concept of legacy clients and automatic registration / automatic browsing
 // is really a UDS API issue, not something intrinsic to uDNS
@@ -5247,7 +5368,7 @@ mDNSexport void uDNS_SetupWABQueries(mDNS *const m)
 {
     SearchListElem **p = &SearchList, *ptr;
     mStatus err;
-    int action = 0;
+    unsigned int action = 0;
 
     // step 1: mark each element for removal
     for (ptr = SearchList; ptr; ptr = ptr->next)
@@ -5263,7 +5384,7 @@ mDNSexport void uDNS_SetupWABQueries(mDNS *const m)
         // before.
         for (ptr = SearchList; ptr; ptr = ptr->next)
             ptr->flag &= ~SLE_DELETE;
-        LogInfo("uDNS_SetupWABQueries: No config change");
+        LogRedact(MDNS_LOG_CATEGORY_STATE, MDNS_LOG_DEFAULT, "uDNS_SetupWABQueries: No config change");
     }
     mDNS_Unlock(m);
 
@@ -5279,7 +5400,10 @@ mDNSexport void uDNS_SetupWABQueries(mDNS *const m)
     while (*p)
     {
         ptr = *p;
-        LogInfo("uDNS_SetupWABQueries:action 0x%x: Flags 0x%x,  AuthRecs %p, InterfaceID %p %##s", action, ptr->flag, ptr->AuthRecs, ptr->InterfaceID, ptr->domain.c);
+        const mDNSu32 nameHash = mDNS_DomainNameFNV1aHash(&ptr->domain);
+        LogRedact(MDNS_LOG_CATEGORY_STATE, MDNS_LOG_DEFAULT,
+            "uDNS_SetupWABQueries -- action: 0x%x, flags: 0x%x, ifid: %p, domain: " PUB_DM_NAME " (%x)",
+            action, (unsigned int)ptr->flag, ptr->InterfaceID, DM_NAME_PARAM(&ptr->domain), nameHash);
         // If SLE_DELETE is set, stop all the queries, deregister all the records and free the memory.
         // Otherwise, check to see what the "action" requires. If a particular action bit is not set and
         // we have started the corresponding queries as indicated by the "flags", stop those queries and
@@ -5301,20 +5425,23 @@ mDNSexport void uDNS_SetupWABQueries(mDNS *const m)
                 if ((ptr->flag & SLE_WAB_BROWSE_QUERY_STARTED) &&
                     !SameDomainName(&ptr->domain, &localdomain) && (ptr->InterfaceID == mDNSInterface_Any))
                 {
-                    LogInfo("uDNS_SetupWABQueries: DELETE  Browse for domain  %##s", ptr->domain.c);
+                    LogRedact(MDNS_LOG_CATEGORY_STATE, MDNS_LOG_DEFAULT,
+                        "uDNS_SetupWABQueries: DELETE Browse for domain -- name hash: %x", nameHash);
                     mDNS_StopGetDomains(m, &ptr->BrowseQ);
                     mDNS_StopGetDomains(m, &ptr->DefBrowseQ);
                 }
                 if ((ptr->flag & SLE_WAB_LBROWSE_QUERY_STARTED) &&
                     !SameDomainName(&ptr->domain, &localdomain) && (ptr->InterfaceID == mDNSInterface_Any))
                 {
-                    LogInfo("uDNS_SetupWABQueries: DELETE  Legacy Browse for domain  %##s", ptr->domain.c);
+                    LogRedact(MDNS_LOG_CATEGORY_STATE, MDNS_LOG_DEFAULT,
+                        "uDNS_SetupWABQueries: DELETE Legacy Browse for domain -- name hash: %x", nameHash);
                     mDNS_StopGetDomains(m, &ptr->AutomaticBrowseQ);
                 }
                 if ((ptr->flag & SLE_WAB_REG_QUERY_STARTED) &&
                     !SameDomainName(&ptr->domain, &localdomain) && (ptr->InterfaceID == mDNSInterface_Any))
                 {
-                    LogInfo("uDNS_SetupWABQueries: DELETE  Registration for domain  %##s", ptr->domain.c);
+                    LogRedact(MDNS_LOG_CATEGORY_STATE, MDNS_LOG_DEFAULT,
+                        "uDNS_SetupWABQueries: DELETE Registration for domain -- name hash: %x", nameHash);
                     mDNS_StopGetDomains(m, &ptr->RegisterQ);
                     mDNS_StopGetDomains(m, &ptr->DefRegisterQ);
                 }
@@ -5326,9 +5453,16 @@ mDNSexport void uDNS_SetupWABQueries(mDNS *const m)
                 {
                     ARListElem *dereg = arList;
                     arList = arList->next;
-                    LogInfo("uDNS_SetupWABQueries: DELETE Deregistering PTR %##s -> %##s", dereg->ar.resrec.name->c, dereg->ar.resrec.rdata->u.name.c);
+                    LogRedact(MDNS_LOG_CATEGORY_STATE, MDNS_LOG_DEFAULT,
+                        "uDNS_SetupWABQueries: DELETE Deregistering PTR -- "
+                        "record: " PRI_DM_NAME " PTR " PRI_DM_NAME, DM_NAME_PARAM(dereg->ar.resrec.name),
+                        DM_NAME_PARAM(&dereg->ar.resrec.rdata->u.name));
                     err = mDNS_Deregister(m, &dereg->ar);
-                    if (err) LogMsg("uDNS_SetupWABQueries:: ERROR!! mDNS_Deregister returned %d", err);
+                    if (err)
+                    {
+                        LogRedact(MDNS_LOG_CATEGORY_STATE, MDNS_LOG_ERROR,
+                            "uDNS_SetupWABQueries: mDNS_Deregister returned error -- error: %d", err);
+                    }
                     // Memory will be freed in the FreeARElemCallback
                 }
                 continue;
@@ -5340,7 +5474,8 @@ mDNSexport void uDNS_SetupWABQueries(mDNS *const m)
             if (!(action & UDNS_WAB_BROWSE_QUERY) && (ptr->flag & SLE_WAB_BROWSE_QUERY_STARTED) &&
                 !SameDomainName(&ptr->domain, &localdomain) && (ptr->InterfaceID == mDNSInterface_Any))
             {
-                LogInfo("uDNS_SetupWABQueries: Deleting Browse for domain  %##s", ptr->domain.c);
+                LogRedact(MDNS_LOG_CATEGORY_STATE, MDNS_LOG_DEFAULT,
+                    "uDNS_SetupWABQueries: Deleting Browse for domain -- name hash: %x", nameHash);
                 ptr->flag &= ~SLE_WAB_BROWSE_QUERY_STARTED;
                 uDNS_DeleteWABQueries(m, ptr, UDNS_WAB_BROWSE_QUERY);
             }
@@ -5348,7 +5483,8 @@ mDNSexport void uDNS_SetupWABQueries(mDNS *const m)
             if (!(action & UDNS_WAB_LBROWSE_QUERY) && (ptr->flag & SLE_WAB_LBROWSE_QUERY_STARTED) &&
                 !SameDomainName(&ptr->domain, &localdomain) && (ptr->InterfaceID == mDNSInterface_Any))
             {
-                LogInfo("uDNS_SetupWABQueries: Deleting Legacy Browse for domain  %##s", ptr->domain.c);
+                LogRedact(MDNS_LOG_CATEGORY_STATE, MDNS_LOG_DEFAULT,
+                    "uDNS_SetupWABQueries: Deleting Legacy Browse for domain -- name hash: %x", nameHash);
                 ptr->flag &= ~SLE_WAB_LBROWSE_QUERY_STARTED;
                 uDNS_DeleteWABQueries(m, ptr, UDNS_WAB_LBROWSE_QUERY);
             }
@@ -5356,7 +5492,8 @@ mDNSexport void uDNS_SetupWABQueries(mDNS *const m)
             if (!(action & UDNS_WAB_REG_QUERY) && (ptr->flag & SLE_WAB_REG_QUERY_STARTED) &&
                 !SameDomainName(&ptr->domain, &localdomain) && (ptr->InterfaceID == mDNSInterface_Any))
             {
-                LogInfo("uDNS_SetupWABQueries: Deleting Registration for domain  %##s", ptr->domain.c);
+                LogRedact(MDNS_LOG_CATEGORY_STATE, MDNS_LOG_DEFAULT,
+                    "uDNS_SetupWABQueries: Deleting Registration for domain -- name hash: %x", nameHash);
                 ptr->flag &= ~SLE_WAB_REG_QUERY_STARTED;
                 uDNS_DeleteWABQueries(m, ptr, UDNS_WAB_REG_QUERY);
             }
@@ -5374,22 +5511,26 @@ mDNSexport void uDNS_SetupWABQueries(mDNS *const m)
                 err1 = mDNS_GetDomains(m, &ptr->BrowseQ,          mDNS_DomainTypeBrowse,              &ptr->domain, ptr->InterfaceID, FoundDomain, ptr);
                 if (err1)
                 {
-                    LogMsg("uDNS_SetupWABQueries: GetDomains for domain %##s returned error(s):\n"
-                           "%d (mDNS_DomainTypeBrowse)\n", ptr->domain.c, err1);
+                    LogRedact(MDNS_LOG_CATEGORY_STATE, MDNS_LOG_ERROR,
+                        "uDNS_SetupWABQueries: GetDomains(mDNS_DomainTypeBrowse) returned error -- "
+                        "name hash: %x, error: %d", nameHash, err1);
                 }
                 else
                 {
-                    LogInfo("uDNS_SetupWABQueries: Starting Browse for domain %##s", ptr->domain.c);
+                    LogRedact(MDNS_LOG_CATEGORY_STATE, MDNS_LOG_DEFAULT,
+                        "uDNS_SetupWABQueries: Starting Browse for domain -- name hash: %x", nameHash);
                 }
                 err2 = mDNS_GetDomains(m, &ptr->DefBrowseQ,       mDNS_DomainTypeBrowseDefault,       &ptr->domain, ptr->InterfaceID, FoundDomain, ptr);
                 if (err2)
                 {
-                    LogMsg("uDNS_SetupWABQueries: GetDomains for domain %##s returned error(s):\n"
-                           "%d (mDNS_DomainTypeBrowseDefault)\n", ptr->domain.c, err2);
+                    LogRedact(MDNS_LOG_CATEGORY_STATE, MDNS_LOG_ERROR,
+                        "uDNS_SetupWABQueries: GetDomains(mDNS_DomainTypeBrowseDefault) returned error -- "
+                        "name hash: %x, error: %d", nameHash, err2);
                 }
                 else
                 {
-                    LogInfo("uDNS_SetupWABQueries: Starting Default Browse for domain %##s", ptr->domain.c);
+                    LogRedact(MDNS_LOG_CATEGORY_STATE, MDNS_LOG_DEFAULT,
+                        "uDNS_SetupWABQueries: Starting Default Browse for domain -- name hash: %x", nameHash);
                 }
                 // For simplicity, we mark a single bit for denoting that both the browse queries have started.
                 // It is not clear as to why one would fail to start and the other would succeed in starting up.
@@ -5411,14 +5552,15 @@ mDNSexport void uDNS_SetupWABQueries(mDNS *const m)
                 err1 = mDNS_GetDomains(m, &ptr->AutomaticBrowseQ, mDNS_DomainTypeBrowseAutomatic,     &ptr->domain, ptr->InterfaceID, FoundDomain, ptr);
                 if (err1)
                 {
-                    LogMsg("uDNS_SetupWABQueries: GetDomains for domain %##s returned error(s):\n"
-                           "%d (mDNS_DomainTypeBrowseAutomatic)\n",
-                           ptr->domain.c, err1);
+                    LogRedact(MDNS_LOG_CATEGORY_STATE, MDNS_LOG_ERROR,
+                        "uDNS_SetupWABQueries: GetDomains(mDNS_DomainTypeBrowseAutomatic) returned error -- "
+                        "name hash: %x, error: %d", nameHash, err1);
                 }
                 else
                 {
                     ptr->flag |= SLE_WAB_LBROWSE_QUERY_STARTED;
-                    LogInfo("uDNS_SetupWABQueries: Starting Legacy Browse for domain %##s", ptr->domain.c);
+                    LogRedact(MDNS_LOG_CATEGORY_STATE, MDNS_LOG_DEFAULT,
+                        "uDNS_SetupWABQueries: Starting Legacy Browse for domain -- name hash: %x", nameHash);
                 }
             }
         }
@@ -5432,22 +5574,26 @@ mDNSexport void uDNS_SetupWABQueries(mDNS *const m)
                 err1 = mDNS_GetDomains(m, &ptr->RegisterQ,        mDNS_DomainTypeRegistration,        &ptr->domain, ptr->InterfaceID, FoundDomain, ptr);
                 if (err1)
                 {
-                    LogMsg("uDNS_SetupWABQueries: GetDomains for domain %##s returned error(s):\n"
-                           "%d (mDNS_DomainTypeRegistration)\n", ptr->domain.c, err1);
+                    LogRedact(MDNS_LOG_CATEGORY_STATE, MDNS_LOG_ERROR,
+                        "uDNS_SetupWABQueries: GetDomains(mDNS_DomainTypeRegistration) returned error -- "
+                        "name hash: %x, error: %d", nameHash, err1);
                 }
                 else
                 {
-                    LogInfo("uDNS_SetupWABQueries: Starting Registration for domain %##s", ptr->domain.c);
+                    LogRedact(MDNS_LOG_CATEGORY_STATE, MDNS_LOG_DEFAULT,
+                        "uDNS_SetupWABQueries: Starting Registration for domain -- name hash: %x", nameHash);
                 }
                 err2 = mDNS_GetDomains(m, &ptr->DefRegisterQ,     mDNS_DomainTypeRegistrationDefault, &ptr->domain, ptr->InterfaceID, FoundDomain, ptr);
                 if (err2)
                 {
-                    LogMsg("uDNS_SetupWABQueries: GetDomains for domain %##s returned error(s):\n"
-                           "%d (mDNS_DomainTypeRegistrationDefault)", ptr->domain.c, err2);
+                    LogRedact(MDNS_LOG_CATEGORY_STATE, MDNS_LOG_ERROR,
+                        "uDNS_SetupWABQueries: GetDomains(mDNS_DomainTypeRegistrationDefault) returned error -- "
+                        "name hash: %x, error: %d", nameHash, err2);
                 }
                 else
                 {
-                    LogInfo("uDNS_SetupWABQueries: Starting Default Registration for domain %##s", ptr->domain.c);
+                    LogRedact(MDNS_LOG_CATEGORY_STATE, MDNS_LOG_DEFAULT,
+                        "uDNS_SetupWABQueries: Starting Default Registration for domain -- name hash: %x", nameHash);
                 }
                 if (!err1 || !err2)
                 {
@@ -5524,17 +5670,22 @@ mDNSexport domainname  *uDNS_GetNextSearchDomain(mDNSInterfaceID InterfaceID, in
     while (p)
     {
         int labels = CountLabels(&p->domain);
-        if (labels > 0)
+        if (labels > 1)
         {
-            const domainname *d = SkipLeadingLabels(&p->domain, labels - 1);
-            if (SameDomainLabel(d->c, (const mDNSu8 *)"\x4" "arpa"))
+            const domainname *d = SkipLeadingLabels(&p->domain, labels - 2);
+            if (SameDomainName(d, (const domainname *)"\x7" "in-addr" "\x4" "arpa") ||
+                SameDomainName(d, (const domainname *)"\x3" "ip6"     "\x4" "arpa"))
             {
                 LogInfo("uDNS_GetNextSearchDomain: skipping search domain %##s, InterfaceID %p", p->domain.c, p->InterfaceID);
                 (*searchIndex)++;
                 p = p->next;
                 continue;
             }
-            if (ignoreDotLocal && SameDomainLabel(d->c, (const mDNSu8 *)"\x5" "local"))
+        }
+        if (ignoreDotLocal && labels > 0)
+        {
+            const domainname *d = SkipLeadingLabels(&p->domain, labels - 1);
+            if (SameDomainLabel(d->c, (const mDNSu8 *)"\x5" "local"))
             {
                 LogInfo("uDNS_GetNextSearchDomain: skipping local domain %##s, InterfaceID %p", p->domain.c, p->InterfaceID);
                 (*searchIndex)++;
@@ -5573,14 +5724,21 @@ mDNSlocal void FlushAddressCacheRecords(mDNS *const m)
     {
         if (cr->resrec.InterfaceID) continue;
 
-        // If a resource record can answer A or AAAA, they need to be flushed so that we will
-        // deliver an ADD or RMV
-        if (RRTypeAnswersQuestionType(&cr->resrec, kDNSType_A) ||
-            RRTypeAnswersQuestionType(&cr->resrec, kDNSType_AAAA))
+        // If resource records can answer A, AAAA or are RRSIGs that cover A/AAAA, they need to be flushed so that we
+        // will deliver an ADD or RMV.
+
+        RRTypeAnswersQuestionTypeFlags flags = kRRTypeAnswersQuestionTypeFlagsNone;
+        const mDNSBool typeMatches = RRTypeAnswersQuestionType(&cr->resrec, kDNSType_A, flags) ||
+                                     RRTypeAnswersQuestionType(&cr->resrec, kDNSType_AAAA, flags);
+        if (!typeMatches)
         {
-            LogInfo("FlushAddressCacheRecords: Purging Resourcerecord %s", CRDisplayString(m, cr));
-            mDNS_PurgeCacheResourceRecord(m, cr);
+            continue;
         }
+
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT, "FlushAddressCacheRecords: Purging Resourcerecord - "
+            "record description: " PRI_S ".", CRDisplayString(m, cr));
+
+        mDNS_PurgeCacheResourceRecord(m, cr);
     }
 }
 
@@ -5632,13 +5790,11 @@ struct CompileTimeAssertionChecks_uDNS
     char sizecheck_SearchListElem[(sizeof(SearchListElem) <=  6381) ? 1 : -1];
 };
 
-#if COMPILER_LIKES_PRAGMA_MARK
-#pragma mark - DNS Push Notification functions
-#endif
+// MARK: - DNS Push functions
 
 #if MDNSRESPONDER_SUPPORTS(COMMON, DNS_PUSH)
 mDNSlocal void DNSPushProcessResponse(mDNS *const m, const DNSMessage *const msg,
-                                      DNSPushNotificationServer *server, ResourceRecord *mrr)
+                                      DNSPushServer *server, ResourceRecord *mrr)
 {
     // "(CacheRecord*)1" is a special (non-zero) end-of-list marker
     // We use this non-zero marker so that records in our CacheFlushRecords list will always have NextInCFList
@@ -5646,6 +5802,7 @@ mDNSlocal void DNSPushProcessResponse(mDNS *const m, const DNSMessage *const msg
     CacheRecord *CacheFlushRecords = (CacheRecord*)1;
     CacheRecord **cfp = &CacheFlushRecords;
     enum { removeName, removeClass, removeRRset, removeRR, addRR } action;
+    const mDNSInterfaceID if_id = DNSPushServerGetInterfaceID(m, server);
 
     // Ignore records we don't want to cache.
 
@@ -5661,7 +5818,8 @@ mDNSlocal void DNSPushProcessResponse(mDNS *const m, const DNSMessage *const msg
 
     if ((mrr->rrtype == kDNSType_CNAME) && SameDomainName(mrr->name, &mrr->rdata->u.name))
     {
-        LogInfo("DNSPushProcessResponse: CNAME loop domain name %##s", mrr->name->c);
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_ERROR, "[PushS%u] DNSPushProcessResponse: Found a CNAME loop - "
+            "rrname: " PRI_DM_NAME ".", server->serial, DM_NAME_PARAM(mrr->name));
         return;
     }
 
@@ -5673,26 +5831,34 @@ mDNSlocal void DNSPushProcessResponse(mDNS *const m, const DNSMessage *const msg
     // If TTL is zero, this is a delete, not an add.
     if ((mDNSs32)mrr->rroriginalttl == -1)
     {
-        LogMsg("DNSPushProcessResponse: Got remove on %##s with type %s",
-               mrr->name, DNSTypeName(mrr->rrtype));
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT,
+            "[PushS%u] DNSPushProcessResponse: Removing a record - "
+            "rrname: " PRI_DM_NAME ", rrtype: " PUB_S ", rdlength: %u, rdata: " PRI_S ".",
+            server->serial, DM_NAME_PARAM(mrr->name), DNSTypeName(mrr->rrtype), mrr->rdlength, RRDisplayString(m, mrr));
         action = removeRR;
     }
     else if ((mDNSs32)mrr->rroriginalttl == -2)
     {
         if (mrr->rrclass == kDNSQClass_ANY)
         {
-            LogMsg("DNSPushProcessResponse: Got Remove Name on %##s", mrr->name);
+            LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT,
+                "[PushS%u] DNSPushProcessResponse: Removing all records with the same name - rrname: " PRI_DM_NAME ".",
+                server->serial, DM_NAME_PARAM(mrr->name));
             action = removeName;
         }
         else if (mrr->rrtype == kDNSQType_ANY)
         {
-            LogMsg("DNSPushProcessResponse: Got Remove Name on %##s", mrr->name);
+            LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT,
+                "[PushS%u] DNSPushProcessResponse: Removing all records with the same name and class - "
+                "rrname: " PRI_DM_NAME ", rrclass: %d" ".", server->serial, DM_NAME_PARAM(mrr->name), mrr->rrclass);
             action = removeClass;
         }
         else
         {
-            LogMsg("DNSPushProcessResponse: Got Remove RRset on %##s, type %s, rdlength %d",
-                   mrr->name, DNSTypeName(mrr->rrtype), mrr->rdlength);
+            LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT,
+                "[PushS%u] DNSPushProcessResponse: Removing the specified RRSet - "
+                "rrname: " PRI_DM_NAME ", rrtype: " PUB_S ", rdlength: %u.",
+                server->serial, DM_NAME_PARAM(mrr->name), DNSTypeName(mrr->rrtype), mrr->rdlength);
             action = removeRRset;
         }
     }
@@ -5718,8 +5884,11 @@ mDNSlocal void DNSPushProcessResponse(mDNS *const m, const DNSMessage *const msg
                       (action == removeRR    && rr->resrec.rrtype == mrr->rrtype  &&
                        SameRDataBody(mrr, &rr->resrec.rdata->u, SameDomainName)))))
                 {
-                    LogInfo("DNSPushProcessResponse purging %##s (%s) %s",
-                            rr->resrec.name, DNSTypeName(mrr->rrtype), CRDisplayString(m, rr));
+                    LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT,
+                        "[PushS%u] DNSPushProcessResponse: Purging RR - "
+                        "rrname: " PRI_DM_NAME ", rrtype: " PUB_S ", rdata: " PRI_S ".", server->serial,
+                        DM_NAME_PARAM(rr->resrec.name), DNSTypeName(rr->resrec.rrtype), CRDisplayString(m, rr));
+
                     // We've found a cache entry to delete.   Now what?
                     mDNS_PurgeCacheResourceRecord(m, rr);
                 }
@@ -5729,21 +5898,14 @@ mDNSlocal void DNSPushProcessResponse(mDNS *const m, const DNSMessage *const msg
     else
     {
         // It's an add.
-        LogMsg("DNSPushProcessResponse: Got add RR on %##s, type %s, length %d",
-               mrr->name, DNSTypeName(mrr->rrtype), mrr->rdlength);
-
-        // When we receive DNS Push responses, we assume a long cache lifetime --
-        // This path is only reached for DNS Push responses; as long as the connection to the server is
-        // live, the RR should stay ypdated.
-        mrr->rroriginalttl = kLLQ_DefLease /* XXX */;
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT,
+            "[PushS%u] DNSPushProcessResponse: Adding a record - "
+            "rrname: " PRI_DM_NAME ", rrtype: " PUB_S ", rdlength: %u, rdata: " PRI_S ".",
+            server->serial, DM_NAME_PARAM(mrr->name), DNSTypeName(mrr->rrtype), mrr->rdlength, RRDisplayString(m, mrr));
 
         // Use the DNS Server we remember from the question that created this DNS Push server structure.
-#if MDNSRESPONDER_SUPPORTS(APPLE, QUERIER)
-		mdns_replace(&mrr->dnsservice, server->dnsservice);
-#else
         mrr->rDNSServer = server->qDNSServer;
-#endif
-        
+
         // 2. See if we want to add this packet resource record to our cache
         // We only try to cache answers if we have a cache to put them in
         if (m->rrcache_size)
@@ -5753,20 +5915,20 @@ mDNSlocal void DNSPushProcessResponse(mDNS *const m, const DNSMessage *const msg
             CacheRecord *rr = mDNSNULL;
 
             // 2a. Check if this packet resource record is already in our cache.
-            rr = mDNSCoreReceiveCacheCheck(m, msg, uDNS_LLQ_Events, slot, cg, &cfp, mDNSNULL);
+            rr = mDNSCoreReceiveCacheCheck(m, msg, uDNS_LLQ_Events, slot, cg, &cfp, if_id);
 
             // If packet resource record not in our cache, add it now
             // (unless it is just a deletion of a record we never had, in which case we don't care)
             if (!rr && mrr->rroriginalttl > 0)
             {
-                rr = CreateNewCacheEntry(m, slot, cg, 0,
-                                         mDNStrue, &server->connection->transport->remote_addr);
+                rr = CreateNewCacheEntryEx(m, slot, cg, 0, mDNStrue, &server->connection->transport->remote_addr,
+                                           kCreateNewCacheEntryFlagsDNSPushSubscribed);
                 if (rr)
                 {
                     // Not clear that this is ever used, but for verisimilitude, set this to look like
                     // an authoritative response to a regular query.
                     rr->responseFlags.b[0] = kDNSFlag0_QR_Response | kDNSFlag0_OP_StdQuery | kDNSFlag0_AA;
-                    rr->responseFlags.b[1] = kDNSFlag1_RC_NoErr | kDNSFlag0_AA;
+                    rr->responseFlags.b[1] = kDNSFlag1_RC_NoErr;
                 }
             }
         }
@@ -5774,20 +5936,22 @@ mDNSlocal void DNSPushProcessResponse(mDNS *const m, const DNSMessage *const msg
 }
 
 mDNSlocal void DNSPushProcessResponses(mDNS *const m, const DNSMessage *const msg, const mDNSu8 *firstAnswer,
-                                           const mDNSu8 *const end, DNSPushNotificationServer *server)
+                                           const mDNSu8 *const end, DNSPushServer *server)
 {
     DNSQuestion *q;
     const mDNSu8 *ptr = firstAnswer;
     mDNSIPPort port;
     port.NotAnInteger = 0;
-    ResourceRecord *mrr = &m->rec.r.resrec;
+    ResourceRecord *const mrr = &m->rec.r.resrec;
+    const mDNSInterfaceID if_id = DNSPushServerGetInterfaceID(m, server);
 
     // Validate the contents of the message
     // XXX Right now this code will happily parse all the valid data and then hit invalid data
     // and give up.  I don't think there's a risk here, but we should discuss it.
     // XXX what about source validation?   Like, if we have a VPN, are we safe?   I think yes, but let's think about it.
-    while ((ptr = GetLargeResourceRecord(m, msg, ptr, end, mDNSNULL, kDNSRecordTypePacketAns, &m->rec)))
+    while ((ptr = GetLargeResourceRecord(m, msg, ptr, end, if_id, kDNSRecordTypePacketAns, &m->rec)))
     {
+
         int gotOne = 0;
         for (q = m->Questions; q; q = q->next)
         {
@@ -5795,12 +5959,17 @@ mDNSlocal void DNSPushProcessResponses(mDNS *const m, const DNSMessage *const ms
                 (q->qtype == mrr->rrtype || q->qtype == kDNSServiceType_ANY)
                 && q->qnamehash == mrr->namehash && SameDomainName(&q->qname, mrr->name))
             {
-                LogMsg("DNSPushProcessResponses found %##s (%s) %d %s %s",
-                       q->qname.c, DNSTypeName(q->qtype), q->state,
-                       q->dnsPushServer ? (q->dnsPushServer->connection
-                                           ? q->dnsPushServer->connection->remote_name
-                                           : "<no push server>") : "<no push server>",
-                       server->connection->remote_name);
+                LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT,
+                    "[R%u->Q%u] DNSPushProcessResponses found the matched question - "
+                    "qname: " PRI_DM_NAME ", qtype: " PUB_S ", LLQ state: " PUB_S ", q's DNS push server: " PRI_S
+                    ", DNS push server: " PRI_S ".", q->request_id, mDNSVal16(q->TargetQID), DM_NAME_PARAM(&q->qname),
+                    DNSTypeName(q->qtype), LLQStateToString(q->state),
+                    q->dnsPushServer ? (q->dnsPushServer->connection
+                                      ? q->dnsPushServer->connection->remote_name
+                                      : "<no DNS push connection>") : "<no DNS push server>",
+                    server->connection->remote_name
+                );
+
                 if (q->dnsPushServer == server)
                 {
                     gotOne++;
@@ -5809,74 +5978,126 @@ mDNSlocal void DNSPushProcessResponses(mDNS *const m, const DNSMessage *const ms
                 }
             }
         }
-        if (!gotOne) {
-            LogMsg("DNSPushProcessResponses: no match for %##s %d %d", mrr->name, mrr->rrtype, mrr->rrclass);
+        if (!gotOne)
+        {
+            LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_ERROR,
+                "[PushS%u->DSO%u] DNSPushProcessResponses found no matched question - "
+                "rrname: " PRI_DM_NAME ", rrtype: " PUB_S ".", server->serial, server->connection->serial,
+                DM_NAME_PARAM(mrr->name), DNSTypeName(mrr->rrtype));
         }
         mrr->RecordType = 0;     // Clear RecordType to show we're not still using it
     }
+
 }
-                                           
+
 static void
-DNSPushStartConnecting(DNSPushNotificationServer *server)
+DNSPushStartConnecting(DNSPushServer *server)
 {
+    if (server->connectInfo == NULL) {
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT,
+                  "[PushS%u] DNSPushStartConnecting: can't connect to server " PRI_DM_NAME "%%%u: no connectInfo",
+                  server->serial, DM_NAME_PARAM(&server->serverName), mDNSVal16(server->port));
+        return;
+    }
     if (dso_connect(server->connectInfo))
     {
         server->connectState = DNSPushServerConnectionInProgress;
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT, "[PushS%u->DSOC%u] Connecting to DNS push server - "
+            "server name: " PRI_DM_NAME ":%u.", server->serial, server->connectInfo->serial,
+            DM_NAME_PARAM(&server->serverName), mDNSVal16(server->port));
     }
     else
     {
         server->connectState = DNSPushServerConnectFailed;
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT, "[PushS%u->DSOC%u] Failed connect to DNS push server - "
+            "server name: " PRI_DM_NAME ":%u.", server->serial, server->connectInfo->serial,
+            DM_NAME_PARAM(&server->serverName), mDNSVal16(server->port));
     }
 }
 
-mDNSexport  void DNSPushReconcileConnection(mDNS *m, DNSQuestion *q)
+static DNSPushZone *DNSPushZoneCreate(const domainname *const name, DNSPushServer *const server, mDNS *const m)
 {
-    DNSPushNotificationZone   *zone;
-    DNSPushNotificationZone   *nextZone;
-
-    if (q->dnsPushServer == mDNSNULL)
+    DNSPushZone *const zone = mDNSPlatformMemAllocateClear(sizeof(*zone));
+    if (zone == mDNSNULL)
     {
-        return;
+        goto exit;
     }
-    
-    // Update the counts
-    for (zone = m->DNSPushZones; zone != mDNSNULL; zone = zone->next)
+
+    AssignDomainName(&zone->zoneName, name);
+    zone->server = server;
+    DNS_PUSH_RETAIN(zone->server); // This new zone holds a reference to the existing server.
+
+    // Add the new zone to the beginning of the m->DNSPushZone list.
+    zone->next = m->DNSPushZones;
+    m->DNSPushZones = zone;
+    DNS_PUSH_RETAIN(m->DNSPushZones); // The m->DNSPushZones list holds a reference to the new zone.
+
+    DNS_PUSH_RETAIN(zone); // This create function will return an object that is retained.
+exit:
+    return zone;
+}
+
+// Release the DNSPushZone held by DNSQuestion.
+static void ReleaseDNSPushZoneForQuestion(DNSQuestion *const q)
+{
+    if (q->dnsPushZone != mDNSNULL)
     {
-        if (zone->server == q->dnsPushServer)
-        {
-            zone->numberOfQuestions--;
-        }
+        DNS_PUSH_RELEASE(q->dnsPushZone, DNSPushZoneFinalize);
+        q->dnsPushZone = mDNSNULL;
     }
-    q->dnsPushServer->numberOfQuestions--;
-
-    nextZone = mDNSNULL;
-    for (zone = m->DNSPushZones; zone != mDNSNULL; zone = nextZone)
+    else
     {
-        nextZone = zone->next;
-        if (zone->numberOfQuestions == 0)
-        {
-            if (zone == m->DNSPushZones)
-                m->DNSPushZones = nextZone;
-            LogInfo("DNSPushReconcileConnection: zone %##s is being freed", &zone->zoneName);
-            mDNSPlatformMemFree(zone);
-         }
-     }
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_FAULT,
+            "[Q%u] Question does not have a associated DNS Push zone - qname: " PRI_DM_NAME ".",
+            mDNSVal16(q->TargetQID), DM_NAME_PARAM(&q->qname));
+    }
+}
 
-    q->dnsPushServer = mDNSNULL;
+// Release the DNSPushServer held by DNSQuestion.
+static void ReleaseDNSPushServerForQuestion(DNSQuestion *const q)
+{
+    if (q->dnsPushServer != mDNSNULL)
+    {
+        // Cannot cancel the server here by calling CancelDNSPushServer(), because there can be other
+        // active questions that also use the current DNS push server, only call CancelDNSPushServer() when
+        // we know the connection to server is invalid, for example, when the DNS server configuration changes.
+        DNS_PUSH_RELEASE(q->dnsPushServer, DNSPushServerFinalize);
+        q->dnsPushServer = mDNSNULL;
+    }
+    else
+    {
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_FAULT,
+            "[Q%u] Question does not have a associated DNS Push server - qname: " PRI_DM_NAME ".",
+            mDNSVal16(q->TargetQID), DM_NAME_PARAM(&q->qname));
+    }
+}
+
+// Release the DNSPushZone and DNSPushServer reference held by DNSQuestion.
+static void ReleaseDNSPushZoneAndServerForQuestion(DNSQuestion *q)
+{
+    if (q->dnsPushZone != mDNSNULL && q->dnsPushServer != mDNSNULL)
+    {
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT, "[Q%u->PushS%u] Releasing the DNS push zone and server"
+            " - zone: " PRI_DM_NAME ", server: " PRI_DM_NAME ".", mDNSVal16(q->TargetQID), q->dnsPushServer->serial,
+            DM_NAME_PARAM(&q->dnsPushZone->zoneName), DM_NAME_PARAM(&q->dnsPushServer->serverName));
+    }
+    ReleaseDNSPushZoneForQuestion(q);
+    ReleaseDNSPushServerForQuestion(q);
 }
 
 static const char kDNSPushActivity_Subscription[] = "dns-push-subscription";
 
-static void DNSPushSendKeepalive(DNSPushNotificationServer *server, mDNSu32 inactivity_timeout, mDNSu32 keepalive_interval)
+static void DNSPushSendKeepalive(DNSPushServer *server, mDNSu32 inactivity_timeout, mDNSu32 keepalive_interval)
 {
     dso_message_t state;
     dso_transport_t *transport = server->connection->transport;
-    if (transport == NULL || transport->outbuf == NULL) {
+    if (transport == NULL || transport->outbuf == NULL)
+    {
         // Should be impossible, don't crash.
-        LogInfo("DNSPushNotificationSendSubscribe: no transport!");
+        LogInfo("DNSPushSendSubscribe: no transport!");
         return;
     }
-    dso_make_message(&state, transport->outbuf, transport->outbuf_size, server->connection, false, 0);
+    dso_make_message(&state, transport->outbuf, transport->outbuf_size, server->connection, false, false, 0, 0, 0);
     dso_start_tlv(&state, kDSOType_Keepalive);
     dso_add_tlv_u32(&state, inactivity_timeout);
     dso_add_tlv_u32(&state, keepalive_interval);
@@ -5884,17 +6105,17 @@ static void DNSPushSendKeepalive(DNSPushNotificationServer *server, mDNSu32 inac
     dso_message_write(server->connection, &state, mDNSfalse);
 }
 
-static void DNSPushNotificationSendSubscriptionChange(mDNSBool subscribe, dso_state_t *dso, DNSQuestion *q)
+static void DNSPushSendSubscriptionChange(mDNSBool subscribe, dso_state_t *dso, DNSQuestion *q)
 {
     dso_message_t state;
     dso_transport_t *transport = dso->transport;
     mDNSu16 len;
     if (transport == NULL || transport->outbuf == NULL) {
         // Should be impossible, don't crash.
-        LogInfo("DNSPushNotificationSendSubscribe: no transport!");
+        LogInfo("DNSPushSendSubscribe: no transport!");
         return;
     }
-    dso_make_message(&state, transport->outbuf, transport->outbuf_size, dso, subscribe ? false : true, q);
+    dso_make_message(&state, transport->outbuf, transport->outbuf_size, dso, subscribe ? false : true, false, 0, 0, q);
     dso_start_tlv(&state, subscribe ? kDSOType_DNSPushSubscribe : kDSOType_DNSPushUnsubscribe);
     len = DomainNameLengthLimit(&q->qname, q->qname.c + (sizeof q->qname));
     dso_add_tlv_bytes(&state, q->qname.c, len);
@@ -5904,70 +6125,133 @@ static void DNSPushNotificationSendSubscriptionChange(mDNSBool subscribe, dso_st
     dso_message_write(dso, &state, mDNSfalse);
 }
 
-static void DNSPushStop(mDNS *m, DNSPushNotificationServer *server)
+void DNSPushZoneRemove(mDNS *const m, const DNSPushServer *const server)
 {
-    mDNSBool found = mDNStrue;
-    DNSQuestion *q;
-    while (found)
+    mDNSBool found = mDNSfalse;
+    for (DNSPushZone **ptrToZoneRef = &m->DNSPushZones; *ptrToZoneRef != mDNSNULL;)
     {
-        found = mDNSfalse;
-        server->connectState = DNSPushServerNoDNSPush;
-        
-        for (q = m->Questions; q; q = q->next)
+        DNSPushZone *zone = *ptrToZoneRef;
+
+        if (zone->server == server)
         {
-            if (q->dnsPushServer == server)
-            {
-                DNSPushReconcileConnection(m, q);
-                q->dnsPushServer = NULL;
-                q->state = LLQ_Poll;
-                q->ThisQInterval = 0;
-                q->LastQTime     = m->timenow;
-                SetNextQueryTime(m, q);
-                break;
-            }
-        }
-    }
-}
-
-mDNSexport void DNSPushServerDrop(DNSPushNotificationServer *server)
-{
-    if (server->connection)
-    {
-        dso_drop(server->connection);
-        server->connection = NULL;
-    }
-    if (server->connectInfo)
-    {
-        dso_connect_state_drop(server->connectInfo);
-    }
-}
-
-static void DNSPushServerFree(mDNS *m, DNSPushNotificationServer *server)
-{
-    DNSPushNotificationServer **sp;
-    DNSPushServerDrop(server);
-
-    sp = &m->DNSPushServers;
-    while (*sp)
-    {
-        if (*sp == server)
-        {
-            *sp = server->next;
-            break;
+            *ptrToZoneRef = zone->next;
+            DNS_PUSH_RELEASE(zone, DNSPushZoneFinalize);
+            found = mDNStrue;
         }
         else
         {
-        	sp = &server->next;
+            ptrToZoneRef = &(zone->next);
         }
     }
-    mDNSPlatformMemFree(server);
+
+    if (!found)
+    {
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_FAULT,
+            "[PushS%u] DNS push zone is not found in the system's list - server name: " PRI_DM_NAME ", refCount: %u.",
+            server->serial, DM_NAME_PARAM(&server->serverName), server->refCount);
+    }
 }
 
-static void DNSPushDSOCallback(void *context, const void *event_context,
+// Remove the DNSPushServer entirely from the system, and its corresponding DNSPushZone is also removed from the system.
+static void DNSPushServerRemove(mDNS *const m, DNSPushServer *server)
+{
+    LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT,
+        "[PushS%u] Removing DNS push server - name: " PRI_DM_NAME ", refCount: %u.", server->serial,
+        DM_NAME_PARAM(&server->serverName), server->refCount);
+
+    // 1. Release all the DNS push zones that use this server from the m->DNSPushZones list.
+    DNSPushZoneRemove(m, server);
+
+    // 2. Remove the server from the mDNSResponder's list.
+    DNSPushServer **server_ptr = &m->DNSPushServers;
+    while ((*server_ptr != mDNSNULL) && (*server_ptr != server))
+    {
+        server_ptr = &(*server_ptr)->next;
+    }
+
+    if (*server_ptr != mDNSNULL)
+    {
+        *server_ptr = server->next;
+        server->next = mDNSNULL;
+        DNS_PUSH_RELEASE(server, DNSPushServerFinalize);
+    }
+    else
+    {
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_FAULT,
+            "[PushS%u] DNS push server is removed but it is not found in the system's list - "
+            "name: " PRI_DM_NAME ", refCount: %u.", server->serial, DM_NAME_PARAM(&server->serverName),
+            server->refCount);
+    }
+}
+
+// Cancel the the DNSPushServer completely:
+// 1. All the existing questions should not use it: completed by UnsubscribeAllQuestionsFromDNSPushServer().
+// 2. All the question created in the future should not use it: completed by DNSPushServerRemove() or by the caller
+//    of DNSPushServerCancel() if alreadyRemovedFromSystem is true.
+// 3. All the underlying objects that are active should be canceled/released/freed.
+// When alreadyRemovedFromSystem is set to true, this function will not iterate the m->DNSPushServers and remove it from
+// the list. When it is true, we will assume that the DNS push server passed in has been removed from the list before
+// the function is called.
+mDNSexport void DNSPushServerCancel(DNSPushServer *server, const mDNSBool alreadyRemovedFromSystem)
+{
+    LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT, "[PushS%u] Canceling DNS push server - "
+        "server name: " PRI_DM_NAME ".", server->serial, DM_NAME_PARAM(&server->serverName));
+
+    // 1. All the existing questions that have the active subscription should unsubscribe from the DNS push server, and
+    // fall back to LLQ poll.
+    UnsubscribeAllQuestionsFromDNSPushServer(server->m, server);
+
+    // 2. All the questions created in the future should not use it, so remove it from the system's list.
+    if (!alreadyRemovedFromSystem)
+    {
+        DNSPushServerRemove(server->m, server);
+    }
+
+    // 3. All the underlying objects that are active should be canceled/released/freed.
+    server->canceling = mDNStrue;
+    server->qDNSServer = mDNSNULL;
+    if (server->connection)
+    {
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT,
+            "[PushS%u->DSO%u] Canceling dso_state_t for DNS push server - server: " PRI_DM_NAME ":%u.",
+            server->serial, server->connection->serial, DM_NAME_PARAM(&server->serverName), mDNSVal16(server->port));
+
+        dso_state_cancel(server->connection);
+
+        // server->connection will be freed in dso_idle().
+        server->connection = mDNSNULL;
+    }
+    if (server->connectInfo)
+    {
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT,
+            "[PushS%u->DSOC%u] Canceling dso_connect_state_t for DNS push server - server: " PRI_DM_NAME ":%u.",
+            server->serial, server->connectInfo->serial, DM_NAME_PARAM(&server->serverName), mDNSVal16(server->port));
+        dso_connect_state_cancel(server->connectInfo);
+
+        // server->connectInfo will be freed in dso_transport_idle().
+        server->connectInfo = mDNSNULL;
+    }
+}
+
+static void DNSPushDSOCallback(void *context, void *event_context,
                                dso_state_t *dso, dso_event_type_t eventType)
 {
+    DNSPushServer *const server = context;
+
+    const uint32_t dso_serial = dso != mDNSNULL ? dso->serial : DSO_STATE_INVALID_SERIAL;
+    LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT, "[DSO%u] New DNSPushDSOCallback - "
+        "context: %p, event_context: %p, dso: %p, eventType: " PUB_S ", server state: " PUB_S ".",
+        dso_serial, context, event_context, dso, dso_event_type_to_string(eventType),
+        server != mDNSNULL ? DNSPushServerConnectStateToString(server->connectState) : "No server");
+
+    if (dso == mDNSNULL)
+    {
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_FAULT, "Calling DNSPushDSOCallback with NULL dso");
+        return;
+    }
+
     const DNSMessage *message;
-    DNSPushNotificationServer *server = context;
+    dso_message_payload_t *payload;
     dso_activity_t *activity;
     const dso_query_receive_context_t *receive_context;
     const dso_disconnect_context_t *disconnect_context;
@@ -5978,320 +6262,865 @@ static void DNSPushDSOCallback(void *context, const void *event_context,
     mDNS *m = server->m;
 
     mDNS_CheckLock(m);
-    
-	switch(eventType)
+
+    switch(eventType)
     {
-	case kDSOEventType_DNSMessage:
+    case kDSOEventType_DNSMessage:
         // We shouldn't get here because we won't use this connection for DNS messages.
-        message = event_context;
-        LogMsg("DNSPushDSOCallback: DNS Message (opcode=%d) received from %##s",
-               (message->h.flags.b[0] & kDNSFlag0_OP_Mask) >> 3, &server->serverName);
-		break;
+        payload = event_context;
+        message = (const DNSMessage *)payload->message;
 
-	case kDSOEventType_DNSResponse:
-        // We shouldn't get here because we already handled any DNS messages
-        message = event_context;
-        LogMsg("DNSPushDSOCallback: DNS Response (opcode=%d) received from %##s",
-               (message->h.flags.b[0] & kDNSFlag0_OP_Mask) >> 3, &server->serverName);
-		break;
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_FAULT,
+            "[PushS%u->DSO%u] Received an unexpected DNS message from the DSO connection - "
+            "opcode: %d, server: " PRI_DM_NAME ":%u.", server->serial, dso_serial,
+            (message->h.flags.b[0] & kDNSFlag0_OP_Mask) >> 3, DM_NAME_PARAM(&server->serverName),
+            mDNSVal16(server->port));
+        break;
 
-	case kDSOEventType_DSOMessage:
-        message = event_context;
-        if (dso->primary.opcode == kDSOType_DNSPushUpdate) {
+    case kDSOEventType_DNSResponse:
+        // We shouldn't get here because we already handled any DNS messages.
+        payload = event_context;
+        message = (const DNSMessage *)payload->message;
+
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_FAULT,
+            "[PushS%u->DSO%u] Received an unexpected DNS response from the DSO connection - "
+            "opcode: %d, server: " PRI_DM_NAME ":%u.", server->serial, dso_serial,
+            (message->h.flags.b[0] & kDNSFlag0_OP_Mask) >> 3, DM_NAME_PARAM(&server->serverName),
+            mDNSVal16(server->port));
+        break;
+
+    case kDSOEventType_DSOMessage:
+        payload = event_context;
+        message = (const DNSMessage *)payload->message;
+        if (dso->primary.opcode == kDSOType_DNSPushUpdate)
+        {
+            LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT,
+                "[PushS%u->DSO%u] Received a DSO message from the DSO connection - "
+                "server: " PRI_DM_NAME ":%u, message length: %u.", server->serial, dso_serial,
+                DM_NAME_PARAM(&server->serverName), mDNSVal16(server->port), dso->primary.length);
+
             DNSPushProcessResponses(server->m, message, dso->primary.payload,
                                     dso->primary.payload + dso->primary.length, server);
-        } else {
-            dso_send_not_implemented(dso, &message->h);
-            LogMsg("DNSPushDSOCallback: Unknown DSO Message (Primary TLV=%d) received from %##s",
-                   dso->primary.opcode, &server->serverName);
         }
-		break;
+        else
+        {
+            dso_send_not_implemented(dso, &message->h);
 
-	case kDSOEventType_DSOResponse:
+            LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_FAULT,
+                "[PushS%u->DSO%u] Received an unknown DSO response from the DSO connection - "
+                "primary tlv: %d, server: " PRI_DM_NAME ":%u.", server->serial, dso_serial, dso->primary.opcode,
+                DM_NAME_PARAM(&server->serverName), mDNSVal16(server->port));
+        }
+        break;
+
+    case kDSOEventType_DSOResponse:
         receive_context = event_context;
         q = receive_context->query_context;
         rcode = receive_context->rcode;
-        if (q) {
-            // If we got an error on a subscribe, we need to evaluate what went wrong
-            if (rcode == kDNSFlag1_RC_NoErr) {
-                LogMsg("DNSPushDSOCallback: Subscription for %##s/%d/%d succeeded.", q->qname.c, q->qtype, q->qclass);
+        if (q)
+        {
+            // If we got an error on a subscribe, we need to evaluate what went wrong.
+            if (rcode == kDNSFlag1_RC_NoErr)
+            {
+                // It is possible that we get duplicate session established responses from the server in a race
+                // condition, where the previous session establishing request has finished but the corresponding query
+                // has been canceled. In which case, indicate that in the log.
+                const mDNSBool sessionEstablishedPreviously = (server->connectState == DNSPushServerSessionEstablished);
+
+                LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT,
+                    "[R%u->Q%u->PushS%u->DSO%u] Received a DSO response from the DSO connection. Subscription SUCCEEDS - "
+                    "qname: " PRI_DM_NAME ", qtype: " PUB_S ", server: " PRI_DM_NAME ":%u" PUB_S ".", q->request_id,
+                    mDNSVal16(q->TargetQID), server->serial, dso_serial, DM_NAME_PARAM(&q->qname),
+                    DNSTypeName(q->qtype), DM_NAME_PARAM(&server->serverName), mDNSVal16(server->port),
+                    sessionEstablishedPreviously ? ", session established previously" : "");
+
                 q->state = LLQ_DNSPush_Established;
                 server->connectState = DNSPushServerSessionEstablished;
-            } else {
-                // Don't use this server.
-                q->dnsPushServer->connectState = DNSPushServerNoDNSPush;
-                q->state = LLQ_Poll;
-                q->ThisQInterval = 0;
-                q->LastQTime     = m->timenow;
-                SetNextQueryTime(m, q);
-                LogMsg("DNSPushDSOCallback: Subscription for %##s/%d/%d failed.", q->qname.c, q->qtype, q->qclass);
+
+                // If the subscription succeeds, then all the records that are cached before the subscription should
+                // be purged. From now on, we rely on the DNS push server to give us the correct notification.
+                mDNS_CheckLock(m);
+                CacheGroup *const cache_group = CacheGroupForName(m, q->qnamehash, &q->qname);
+                if (cache_group != mDNSNULL)
+                {
+                    for (CacheRecord *cache_record = cache_group->members; cache_record != mDNSNULL;
+                         cache_record = cache_record->next)
+                    {
+                        if (!SameNameCacheRecordAnswersQuestion(cache_record, q))
+                        {
+                            continue;
+                        }
+                        if (cache_record->DNSPushSubscribed)
+                        {
+                            const ResourceRecord *const rr = &cache_record->resrec;
+                            // If the session has been established previously, it is possible that the server has
+                            // sent some responses back that can be used to answer queries. In which case, it is
+                            // valid that the record from the responses is DNS-push-subscribed. However, we still
+                            // want to purge it soon because the record might have been updated by the server. The
+                            // current subscription will let the server send the new(or duplicate if the records do not
+                            // change) responses, which will replace or rescue the old ones. If it has not been
+                            // established yet, then it is invalid to have a subscribed record in the cache.
+                            if (!sessionEstablishedPreviously)
+                            {
+                                LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_FAULT,
+                                    "[R%u->Q%u->PushS%u->DSO%u] Already have an existing DNS push subscribed record in the cache - "
+                                    "rrname: " PRI_DM_NAME ", rrtype: " PUB_S ", rdlength: %u, rdata: " PRI_S ".",
+                                    q->request_id, mDNSVal16(q->TargetQID), server->serial, dso_serial,
+                                    DM_NAME_PARAM(rr->name), DNSTypeName(rr->rrtype), rr->rdlength,
+                                    RRDisplayString(m, rr));
+                            }
+                            cache_record->DNSPushSubscribed = mDNSfalse;
+                        }
+                        // Instead of purging the record immediately, we give the record 1 second to be rescued by a
+                        // possible following subscription add event to avoid unnecessary add/remove/add sequence.
+                        RefreshCacheRecord(m, cache_record, 1);
+                    }
+                }
             }
-        } else {
-            LogMsg("DNSPushDSOCallback: DSO Response (Primary TLV=%d) (RCODE=%d) (no query) received from %##s",
-                   dso->primary.opcode, receive_context->rcode, &server->serverName);
+            else
+            {
+                // Don't use this server.
+                server->connectState = DNSPushServerNoDNSPush;
+                StartLLQPolling(m, q);
+
+                LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_FAULT,
+                    "[R%u->Q%u->PushS%u->DSO%u] Received a DSO response with non-zero error code from the DSO connection. Subscription FAILED, fall back to LLQ poll - "
+                    "qname: " PRI_DM_NAME ", qtype: " PUB_S ", server: " PRI_DM_NAME ":%u, rcode: %d.", q->request_id,
+                    mDNSVal16(q->TargetQID), server->serial, dso_serial, DM_NAME_PARAM(&q->qname),
+                    DNSTypeName(q->qtype), DM_NAME_PARAM(&server->serverName), mDNSVal16(server->port), rcode);
+            }
+        }
+        else
+        {
+            LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT,
+                "[PushS%u->DSO%u] Received a DSO response from DSO connection. Session ESTABLISHED, but the query has been canceled. - "
+                "primary tlv: %d, rcode: %d, server: " PRI_DM_NAME ":%u.", server->serial, dso_serial,
+                dso->primary.opcode, receive_context->rcode, DM_NAME_PARAM(&server->serverName),
+                mDNSVal16(server->port));
+
             server->connectState = DNSPushServerSessionEstablished;
         }
-		break;
+        break;
 
-	case kDSOEventType_Finalize:
-		LogMsg("DNSPushDSOCallback: Finalize");
-		break;
+    case kDSOEventType_Finalize:
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT, "[PushS%u->DSO%u] Finalizing dso_state_t - "
+            "server name: " PRI_DM_NAME ":%u.", server->serial, dso->serial, DM_NAME_PARAM(&server->serverName),
+            mDNSVal16(server->port));
 
-	case kDSOEventType_Connected:
-        LogMsg("DNSPushDSOCallback: Connected to %##s", &server->serverName);
-        server->connectState = DNSPushServerConnected;
-        for (activity = dso->activities; activity; activity = activity->next) {
-            DNSPushNotificationSendSubscriptionChange(mDNStrue, dso, activity->context);
+        if (dso->context_callback != NULL)
+        {
+            // Give the context a callback with dso_life_cycle_free state, so that the context can do the final cleanup.
+            dso->context_callback(dso_life_cycle_free, dso->context, dso);
         }
-		break;
+        mDNSPlatformMemFree(dso);
+        break;
 
-	case kDSOEventType_ConnectFailed:
-        DNSPushStop(m, server);
-        LogMsg("DNSPushDSOCallback: Connection to %##s failed", &server->serverName);
-		break;
+    case kDSOEventType_Connected:
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT, "[PushS%u->DSO%u] DNS push server CONNECTED - "
+            "server name: " PRI_DM_NAME ":%u.", server->serial, dso->serial, DM_NAME_PARAM(&server->serverName),
+            mDNSVal16(server->port));
 
-	case kDSOEventType_Disconnected:
+        server->connectState = DNSPushServerConnected;
+        for (activity = dso->activities; activity; activity = activity->next)
+        {
+            DNSPushSendSubscriptionChange(mDNStrue, dso, activity->context);
+        }
+        break;
+
+    case kDSOEventType_ConnectFailed:
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_ERROR, "[PushS%u->DSO%u] DNS push server FAILED TO CONNECT - "
+            "server name: " PRI_DM_NAME ":%u.", server->serial, dso->serial, DM_NAME_PARAM(&server->serverName),
+            mDNSVal16(server->port));
+        DNSPushServerCancel(server, mDNSfalse);
+        break;
+
+    case kDSOEventType_Disconnected:
         disconnect_context = event_context;
+
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_ERROR, "[PushS%u->DSO%u] DNS push server disconnected - "
+                  "server name: " PRI_DM_NAME ":%u, delay = %u, " PUB_S, server->serial, dso->serial,
+                  DM_NAME_PARAM(&server->serverName), mDNSVal16(server->port), disconnect_context->reconnect_delay,
+                  server->connectInfo ? "connectable" : "stale");
+
+        // We can get a disconnect event after the connection has been canceled from our end; in this case, we don't
+        // have any work to do.
+        if (server->connectInfo == NULL) {
+            break;
+        }
 
         // If a network glitch broke the connection, try to reconnect immediately.  But if this happens
         // twice, don't just blindly reconnect.
-        if (disconnect_context->reconnect_delay == 0) {
-            if ((server->lastDisconnect + 90 * mDNSPlatformOneSecond) - m->timenow > 0) {
-                reconnect_when = 3600000; // If we get two disconnects in quick succession, wait an hour before trying again.
-            } else {
-                DNSPushStartConnecting(server);
-                LogMsg("DNSPushDSOCallback: Connection to %##s disconnected, trying immediate reconnect",
-                       &server->serverName);
+        if (disconnect_context->reconnect_delay == 0)
+        {
+            if (m->timenow - server->lastDisconnect < 90 * mDNSPlatformOneSecond)
+            {
+                reconnect_when = 60; // If we get two disconnects in quick succession, wait a minute before trying again.
             }
-        } else {
+            else
+            {
+                LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT,
+                    "[PushS%u->DSO%u] Connection to the DNS push server disconnected, trying immediate reconnect - "
+                    "server name: " PRI_DM_NAME ":%u.", server->serial, dso->serial, DM_NAME_PARAM(&server->serverName),
+                    mDNSVal16(server->port));
+
+                DNSPushStartConnecting(server);
+            }
+        }
+        else
+        {
             reconnect_when = disconnect_context->reconnect_delay;
         }
-        if (reconnect_when != 0) {
-            LogMsg("DNSPushDSOCallback: Holding server %##s out as not reconnectable for %lf seconds",
-                   &server->serverName, 1000.0 * (reconnect_when - m->timenow) / (double)mDNSPlatformOneSecond);
+        if (reconnect_when != 0)
+        {
+            LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT,
+                "[PushS%u->DSO%u] Holding the DNS push server out as not reconnectable for a while - "
+                "duration: %d, server name: " PRI_DM_NAME ":%u.",
+                server->serial, dso->serial, reconnect_when,
+                DM_NAME_PARAM(&server->serverName), mDNSVal16(server->port));
+
             dso_schedule_reconnect(m, server->connectInfo, reconnect_when);
         }
         server->lastDisconnect = m->timenow;
-        server->connection = mDNSNULL;
-		break;
+        break;
 
-        // We don't reconnect unless there is demand.   The reason we have this event is so that we can
-        // leave the DNSPushNotificationServer data structure around to _prevent_ attempts to reconnect
-        // before the reconnect delay interval has expired.   When we get this call, we just free up the
-        // server.
+        // We get this event when a connection has been dropped and it's time to reconnect. This can happen either
+        // because we got a hard connection drop, or because we got a RetryDelay DSO message. In the latter case,
+        // the expectation is that we will get this callback when the delay has expired. This is actually set up
+        // in this same function when we get a kDSOEventType_RetryDelay event.
     case kDSOEventType_ShouldReconnect:
         // This should be unnecessary, but it would be bad to accidentally have a question pointing at
         // a server that had been freed, so make sure we don't.
-        LogMsg("DNSPushDSOCallback: ShouldReconnect timer for %##s fired, disposing of it.", &server->serverName);
-        DNSPushStop(m, server);
-        DNSPushServerFree(m, server);
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT,
+            "[PushS%u->DSO%u] ShouldReconnect timer fired for the DNS push server: reconnecting - "
+            "server name: " PRI_DM_NAME ":%u.", server->serial, dso->serial, DM_NAME_PARAM(&server->serverName),
+            mDNSVal16(server->port));
+        if (server->connectInfo == NULL) {
+            DNSPushStartConnecting(server);
+        } else {
+            server->connection = dso;
+            dso_reconnect(server->connectInfo, dso);
+        }
         break;
 
     case kDSOEventType_Keepalive:
-        LogMsg("DNSPushDSOCallback: Keepalive timer for %##s fired.", &server->serverName);
-        keepalive_context = event_context;
-        DNSPushSendKeepalive(server, keepalive_context->inactivity_timeout, keepalive_context->keepalive_interval);
+        if (server->connection == NULL || server->connection->transport == NULL) {
+            LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT,
+                      "[PushS%u->DSO%u] Keepalive: connection to the DNS push server missing - server name: " PRI_DM_NAME ":%u.",
+                      server->serial, dso->serial, DM_NAME_PARAM(&server->serverName), mDNSVal16(server->port));
+        } else {
+            LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT,
+                      "[PushS%u->DSO%u] Keepalive timer for the DNS push server fired - server name: " PRI_DM_NAME ":%u.",
+                      server->serial, dso->serial, DM_NAME_PARAM(&server->serverName), mDNSVal16(server->port));
+            keepalive_context = event_context;
+
+            DNSPushSendKeepalive(server, keepalive_context->inactivity_timeout, keepalive_context->keepalive_interval);
+        }
         break;
 
     case kDSOEventType_KeepaliveRcvd:
-        LogMsg("DNSPushDSOCallback: Keepalive message received from %##s.", &server->serverName);
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT,
+            "[PushS%u->DSO%u] Keepalive message received from the DNS push server - server name: " PRI_DM_NAME ":%u.",
+            server->serial, dso->serial, DM_NAME_PARAM(&server->serverName), mDNSVal16(server->port));
         break;
-        
+
     case kDSOEventType_Inactive:
         // The set of activities went to zero, and we set the idle timeout.   And it expired without any
         // new activities starting.   So we can disconnect.
-        LogMsg("DNSPushDSOCallback: Inactivity timer for %##s fired, disposing of it.", &server->serverName);
-        DNSPushStop(m, server);
-        DNSPushServerFree(m, server);
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT, "[PushS%u->DSO%u] Connection is inactive now - "
+            "server name: " PRI_DM_NAME ":%u.", server->serial, dso->serial, DM_NAME_PARAM(&server->serverName),
+            mDNSVal16(server->port));
+
+        DNSPushServerCancel(server, mDNSfalse);
         break;
 
     case kDSOEventType_RetryDelay:
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT, "[PushS%u->DSO%u] Planning reconnecting - "
+            "server name: " PRI_DM_NAME ":%u.", server->serial, dso->serial, DM_NAME_PARAM(&server->serverName),
+            mDNSVal16(server->port));
+
         disconnect_context = event_context;
-        DNSPushStop(m, server);
         dso_schedule_reconnect(m, server->connectInfo, disconnect_context->reconnect_delay);
         break;
     }
 }
 
-DNSPushNotificationServer *GetConnectionToDNSPushNotificationServer(mDNS *m, DNSQuestion *q)
+static DNSPushServer *DNSPushServerCreate(const domainname *const name, const mDNSIPPort port,
+    DNSServer *const qDNSServer,
+    mDNS *const m);
+
+// This function retains the DNSPushZone and DNSPushServer returned in *outZone and *outServer.
+static mDNSBool DNSPushZoneAndServerCopy(mDNS *m, DNSQuestion *q,
+    DNSPushZone **const outZone, DNSPushServer **const outServer)
 {
-    DNSPushNotificationZone   *zone;
-    DNSPushNotificationServer *server;
-    DNSPushNotificationZone   *newZone;
-    DNSPushNotificationServer *newServer;
-    char name[MAX_ESCAPED_DOMAIN_NAME];
+    DNSPushZone   *newZone = mDNSNULL;
+    DNSPushServer *newServer = mDNSNULL;
 
-    // If we already have a question for this zone and if the server is the same, reuse it
-    for (zone = m->DNSPushZones; zone != mDNSNULL; zone = zone->next)
+    *outZone = NULL;
+    *outServer = NULL;
+
+    // If we already have a question for this zone and if the server is the same, reuse it.
+    for (DNSPushZone *zone = m->DNSPushZones; zone != mDNSNULL; zone = zone->next)
     {
-        LogMsg("GetConnectionToDNSPushNotificationServer: zone compare zone %##s question %##s", &zone->zoneName, &q->nta->ChildName);
-        if (SameDomainName(&q->nta->ChildName, &zone->zoneName))
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEBUG, "[Q%u] Comparing zone with the question's zone - "
+            "zone: " PRI_DM_NAME ", question zone: " PRI_DM_NAME ".", mDNSVal16(q->TargetQID),
+            DM_NAME_PARAM(&zone->zoneName), DM_NAME_PARAM(&q->nta->ZoneName));
+
+        if (!SameDomainName(&q->nta->ZoneName, &zone->zoneName))
         {
-            DNSPushNotificationServer *zoneServer = mDNSNULL;
-            zoneServer = zone->server;
-            if (zoneServer != mDNSNULL) {
-                LogMsg("GetConnectionToDNSPushNotificationServer: server compare server %##s question %##s",
-                       &zoneServer->serverName, &q->nta->Host);
-                if (SameDomainName(&q->nta->Host, &zoneServer->serverName))
-                {
-                    LogMsg("GetConnectionToDNSPushNotificationServer: server and zone already present.");
-                    zone->numberOfQuestions++;
-                    zoneServer->numberOfQuestions++;
-                    return zoneServer;
-                }
+            continue;
+        }
+
+        DNSPushServer *const zoneServer = zone->server;
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEBUG, "[Q%u] Comparing server with the question's target host - "
+            "server name: " PRI_DM_NAME ", question target host: " PRI_DM_NAME ".", mDNSVal16(q->TargetQID),
+            DM_NAME_PARAM(&zoneServer->serverName), DM_NAME_PARAM(&q->nta->Host));
+
+        if (zoneServer == mDNSNULL || !SameDomainName(&q->nta->Host, &zoneServer->serverName))
+        {
+            continue;
+        }
+
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT,
+            "[Q%u->PushS%u] Retaining an existing DNS push zone and server for the question - "
+            "zone name: " PRI_DM_NAME ", server name: " PRI_DM_NAME ".", mDNSVal16(q->TargetQID), zoneServer->serial,
+            DM_NAME_PARAM(&zone->zoneName), DM_NAME_PARAM(&zoneServer->serverName));
+
+        *outZone = zone;
+        DNS_PUSH_RETAIN(*outZone);
+        *outServer = zoneServer;
+        DNS_PUSH_RETAIN(*outServer);
+
+        goto exit;
+    }
+
+    // If we have a connection to this server but it is for a different zone, create a new zone entry and reuse the connection.
+    for (DNSPushServer *server = m->DNSPushServers; server != mDNSNULL; server = server->next)
+    {
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEBUG, "[Q%u] Comparing server with the question's target host - "
+            "server name: " PRI_DM_NAME ", question target host: " PRI_DM_NAME ".", mDNSVal16(q->TargetQID),
+            DM_NAME_PARAM(&server->serverName), DM_NAME_PARAM(&q->nta->Host));
+
+        if (!SameDomainName(&q->nta->Host, &server->serverName))
+        {
+            continue;
+        }
+
+        newZone = DNSPushZoneCreate(&q->nta->ZoneName, server, m);
+        if (newZone == mDNSNULL)
+        {
+            goto exit;
+        }
+
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT,
+            "[Q%u->PushS%u] Retaining a new DNS push zone and an existing server for the question - "
+            "new zone name: " PRI_DM_NAME ", server name: " PRI_DM_NAME ".", mDNSVal16(q->TargetQID), server->serial,
+            DM_NAME_PARAM(&newZone->zoneName), DM_NAME_PARAM(&server->serverName));
+
+        *outZone = newZone;
+        // newZone = mDNSNULL; The ownership is now transferred.
+        *outServer = server;
+        DNS_PUSH_RETAIN(*outServer);
+
+        goto exit;
+    }
+
+    // If we do not have any existing connections, create a new connection.
+    newServer = DNSPushServerCreate(&q->nta->Host, q->nta->Port,
+                                    q->qDNSServer,
+                                    m);
+    if (newServer == mDNSNULL)
+    {
+        goto exit;
+    }
+
+    newZone = DNSPushZoneCreate(&q->nta->ZoneName, newServer, m);
+
+    LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT,
+        "[Q%u->PushS%u] Retaining a new DNS push zone and a new server for the question - "
+        "new zone name: " PRI_DM_NAME ", server name: " PRI_DM_NAME ".", mDNSVal16(q->TargetQID), newServer->serial,
+        DM_NAME_PARAM(&newZone->zoneName), DM_NAME_PARAM(&newServer->serverName));
+
+    *outZone = newZone;
+    // newZone = mDNSNULL; The ownership is now transferred.
+    *outServer = newServer;
+    newServer = mDNSNULL;
+
+exit:
+    if (newServer != mDNSNULL)
+    {
+        // Revert the work done by DNSPushZoneCreate().
+        DNSPushServerCancel(newServer, mDNSfalse);
+        DNS_PUSH_RELEASE(newServer, DNSPushServerFinalize); // newServer removes the reference to it.
+        // newServer = mDNSNULL; The reference held is released.
+        // Then the last reference of the newServer will be released in DNSPushDSOCallback() when dso_idle() cleans
+        // dso_connections_needing_cleanup list.
+    }
+    return *outZone != mDNSNULL && *outServer != mDNSNULL;
+}
+
+static bool DSOLifeCycleContextCallBack(const dso_life_cycle_t life_cycle, void *const context,
+                                        dso_state_t *const dso)
+{
+    DNSPushServer *server = context;
+    bool status = false;
+    if (server == mDNSNULL || dso == mDNSNULL)
+    {
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_FAULT,
+            "DSOLifeCycleContextCallBack gets called with NULL pointer - server: %p, dso: %p.",
+            context, dso);
+        goto exit;
+    }
+
+    switch (life_cycle)
+    {
+        case dso_life_cycle_create:
+            DNS_PUSH_RETAIN(server);
+            break;
+        case dso_life_cycle_cancel:
+            // If the DNS Push server is being canceled, then and only then do we want the dso to be collected.
+            if (server->canceling) {
+                status = true;
             }
+            // Otherwise, we expect the DSO object to continue to be used for the next connection attempt to a
+            // working DSO server.
+            break;
+        case dso_life_cycle_free:
+            DNS_PUSH_RELEASE(server, DNSPushServerFinalize);
+            dso->context = mDNSNULL;
+            break;
+    }
+exit:
+    return status;
+}
+
+static bool DSOConnectLifeCycleContextCallBack(const dso_connect_life_cycle_t life_cycle, void *const context,
+                                               dso_connect_state_t *const dso_connect)
+{
+    DNSPushServer *server = context;
+    bool status = false;
+
+    // Only check the parameter for dso_connect_life_cycle_create and dso_connect_life_cycle_cancel.
+    if (life_cycle == dso_connect_life_cycle_create || life_cycle == dso_connect_life_cycle_cancel)
+    {
+        if (server == mDNSNULL || dso_connect == mDNSNULL)
+        {
+            LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_FAULT,
+                "DSOConnectLifeCycleContextCallBack gets called with NULL pointer - context: %p, dso_connect: %p.",
+                context, dso_connect);
+            goto exit;
         }
     }
 
-    // If we have a connection to this server but it is for a differnt zone, create a new zone entry and reuse the connection
-    for (server = m->DNSPushServers; server != mDNSNULL; server = server->next)
+    switch (life_cycle)
     {
-        LogMsg("GetConnectionToDNSPushNotificationServer: server compare server %##s question %##s",
-               &server->serverName, &q->nta->Host);
-        if (SameDomainName(&q->nta->Host, &server->serverName))
-        {
-            newZone = (DNSPushNotificationZone *) mDNSPlatformMemAllocateClear(sizeof(*newZone));
-            if (newZone == NULL)
-            {
-                return NULL;
-            }
-            newZone->numberOfQuestions = 1;
-            newZone->zoneName = q->nta->ChildName;
-            newZone->server = server;
+        case dso_connect_life_cycle_create:
+            DNS_PUSH_RETAIN(server);
+            break;
+        case dso_connect_life_cycle_cancel:
+            DNS_PUSH_RELEASE(server, DNSPushServerFinalize);
+            dso_connect->context = mDNSNULL;
+            status = true;
+            break;
+        case dso_connect_life_cycle_free:
+            // Do nothing, the context has been freed in dso_connect_life_cycle_cancel case above.
+            break;
+    }
+exit:
+    return status;
+}
 
-            // Add the new zone to the begining of the list
-            newZone->next = m->DNSPushZones;
-            m->DNSPushZones = newZone;
+static DNSPushServer *DNSPushServerCreate(const domainname *const name, const mDNSIPPort port,
+    DNSServer *const qDNSServer,
+    mDNS *const m)
+{
+    DNSPushServer *serverToReturn = mDNSNULL;
+    DNSPushServer *server = mDNSNULL;
 
-            server->numberOfQuestions++;
-            LogMsg("GetConnectionToDNSPushNotificationServer: server already present.");
-            return server;
-        }
+    server = mDNSPlatformMemAllocateClear(sizeof(*server));
+    if (server == mDNSNULL)
+    {
+        goto exit;
+    }
+    DNS_PUSH_RETAIN(server); // This create function will return an object that is retained.
+
+    // Used to uniquely mark DNSPushServer objects, incremented once for each DNSPushServer created.
+    // DNS_PUSH_SERVER_INVALID_SERIAL(0) is used to identify the invalid DNSPushServer.
+    static uint32_t serial = DNS_PUSH_SERVER_INVALID_SERIAL + 1;
+    server->serial = serial++;
+
+    AssignDomainName(&server->serverName, name);
+    server->port = port;
+    server->m = m;
+    server->canceling = mDNSfalse;
+
+    char serverNameCStr[MAX_ESCAPED_DOMAIN_NAME];
+    ConvertDomainNameToCString(name, serverNameCStr);
+    // server is being passed to dso_state_create() to create dso_state_t, so dso_state_t also holds a reference to the
+    // new server. server will be retained in DSOLifeCycleContextCallBack: case dso_life_cycle_create.
+    server->connection = dso_state_create(mDNSfalse, 10, serverNameCStr, DNSPushDSOCallback, server,
+                                          DSOLifeCycleContextCallBack, mDNSNULL);
+    if (server->connection == mDNSNULL)
+    {
+        goto exit;
     }
 
-    // If we do not have any existing connections, create a new connection
-    newServer = (DNSPushNotificationServer *) mDNSPlatformMemAllocateClear(sizeof(*newServer));
-    if (newServer == NULL)
+    // server is being passed to dso_connect_state_create() to create dso_connect_state_t, so dso_connect_state_t also
+    // holds a reference to the new server. server will be retained in DSOConnectLifeCycleContextCallBack: case
+    // dso_life_cycle_create. If dso_connect_state_t creates a new dso_state_t later in dso_connection_succeeded(),
+    // server will also be retained in DSOLifeCycleContextCallBack: case dso_life_cycle_create, when calling
+    // dso_state_create().
+    server->connectInfo = dso_connect_state_create(serverNameCStr, mDNSNULL, port, 10, AbsoluteMaxDNSMessageData,
+        AbsoluteMaxDNSMessageData, DNSPushDSOCallback, server->connection, server,
+        DSOLifeCycleContextCallBack, DSOConnectLifeCycleContextCallBack, "DNSPushServerCreate");
+    if (server->connectInfo != mDNSNULL)
     {
-        return NULL;
-    }
-    newZone = (DNSPushNotificationZone *) mDNSPlatformMemAllocateClear(sizeof(*newZone));
-    if (newZone == NULL)
-    {
-        mDNSPlatformMemFree(newServer);
-        return NULL;
-    }
-
-    newServer->m = m;
-    newServer->numberOfQuestions = 1;
-    AssignDomainName(&newServer->serverName, &q->nta->Host);
-    newServer->port = q->nta->Port;
-#if MDNSRESPONDER_SUPPORTS(APPLE, QUERIER)
-    mdns_replace(&newServer->dnsservice, q->dnsservice);
-#else
-    newServer->qDNSServer = q->qDNSServer;
-#endif
-    ConvertDomainNameToCString(&newServer->serverName, name);
-    newServer->connection = dso_create(mDNSfalse, 10, name, DNSPushDSOCallback, newServer, NULL);
-    if (newServer->connection == NULL)
-    {
-        mDNSPlatformMemFree(newServer);
-        mDNSPlatformMemFree(newZone);
-        return NULL;
-    }
-    newServer->connectInfo = dso_connect_state_create(name, mDNSNULL, newServer->port, 10,
-                                                      AbsoluteMaxDNSMessageData, AbsoluteMaxDNSMessageData,
-                                                      DNSPushDSOCallback, newServer->connection, newServer, "GetDSOConnectionToPushServer");
-    if (newServer->connectInfo)
-    {
-        dso_connect_state_use_tls(newServer->connectInfo);
-        DNSPushStartConnecting(newServer);
+        dso_connect_state_use_tls(server->connectInfo);
+        DNSPushStartConnecting(server);
     }
     else
     {
-        newServer->connectState = DNSPushServerConnectFailed;
-    }    
-    newZone->numberOfQuestions = 1;
-    newZone->zoneName = q->nta->ChildName;
-    newZone->server = newServer;
+        server->connectState = DNSPushServerConnectFailed;
+    }
 
-    // Add the new zone to the begining of the list
-    newZone->next   = m->DNSPushZones;
-    m->DNSPushZones = newZone;
+    server->qDNSServer = qDNSServer;
 
-    newServer->next   = m->DNSPushServers;
-    m->DNSPushServers = newServer;
-    LogMsg("GetConnectionToDNSPushNotificationServer: allocated new server.");
+    server->next = m->DNSPushServers;
+    m->DNSPushServers = server;
+    DNS_PUSH_RETAIN(m->DNSPushServers); // The m->DNSPushServers holds a new reference to the new server.
 
-    return newServer;
+    serverToReturn = server;
+    server = mDNSNULL; // The ownership is now transferred.
+
+    LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT, "[PushS%u->DSO%u->DSOC%u] New DNSPushServer created - "
+        "server: %p, server name: " PRI_DM_NAME ".", serverToReturn->serial, serverToReturn->connection->serial,
+        serverToReturn->connectInfo != mDNSNULL ? serverToReturn->connectInfo->serial : DSO_CONNECT_STATE_INVALID_SERIAL,
+        serverToReturn, DM_NAME_PARAM(&serverToReturn->serverName));
+
+exit:
+    mDNSPlatformMemFree(server);
+    return serverToReturn;
 }
 
-DNSPushNotificationServer *SubscribeToDNSPushNotificationServer(mDNS *m, DNSQuestion *q)
+mDNSexport mDNSInterfaceID DNSPushServerGetInterfaceID(mDNS *const m, const DNSPushServer *const server)
 {
-    DNSPushNotificationServer *server = GetConnectionToDNSPushNotificationServer(m, q);
+    mDNSInterfaceID ifID = mDNSInterface_Any;
+    if (server)
+    {
+        bool hasLocalPurview = false;
+        if (hasLocalPurview && server->connectInfo)
+        {
+            // If the underlying DNS service has local purview, then this server is specifically related to the
+            // interface where the DSO connection is established.
+            const dso_connect_state_t *const dcs = server->connectInfo;
+            if (dcs->if_idx != 0)
+            {
+                ifID = mDNSPlatformInterfaceIDfromInterfaceIndex(m, dcs->if_idx);
+            }
+        }
+    }
+    return ifID;
+}
+
+mDNSexport void DNSPushServerFinalize(DNSPushServer *const server)
+{
+    LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT, "[PushS%u] DNSPushServer finalizing - "
+        "server: %p, server name: " PRI_DM_NAME ".", server->serial, server, DM_NAME_PARAM(&server->serverName));
+
+    if (server->connection != mDNSNULL || server->connectInfo != mDNSNULL)
+    {
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_FAULT,
+            "[PushS%u] server was not canceled before it gets finalized - "
+            "server name: " PRI_DM_NAME ", server->connection: %p, server->connectInfo: %p.", server->serial,
+            DM_NAME_PARAM(&server->serverName), server->connection, server->connectInfo);
+    }
+    mDNSPlatformMemFree(server);
+}
+
+mDNSexport void DNSPushZoneFinalize(DNSPushZone *const zone)
+{
+    if (zone->server != mDNSNULL)
+    {
+        DNS_PUSH_RELEASE(zone->server, DNSPushServerFinalize);
+    }
+    else
+    {
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_ERROR,
+            "The zone being released does not have any DNS push server associated - zone: " PRI_DM_NAME,
+            DM_NAME_PARAM(&zone->zoneName));
+    }
+
+    mDNSPlatformMemFree(zone);
+}
+
+static mDNSBool SubscribeToDNSPushServer(mDNS *m, DNSQuestion *q,
+    DNSPushZone **const outZone, DNSPushServer **const outServer)
+{
+    DNSPushZone *zoneSelected = mDNSNULL;
+    DNSPushServer *serverSelected = mDNSNULL;
+    mDNSBool succeeded = DNSPushZoneAndServerCopy(m, q, &zoneSelected, &serverSelected);
+    if (!succeeded)
+    {
+        goto exit;
+    }
+
+    // server->connection should never be NULL here.
+    if (serverSelected->connection == NULL)
+    {
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_FAULT,
+            "The zone being subscribed does not have any DSO object associated - zone: " PRI_DM_NAME,
+            DM_NAME_PARAM(&zoneSelected->zoneName));
+        goto exit;
+    }
+
     char name[MAX_ESCAPED_DOMAIN_NAME + 9];  // type(hex)+class(hex)+name
     dso_activity_t *activity;
-    if (server == mDNSNULL) return server;
 
     // Now we have a connection to a push notification server.   It may be pending, or it may be active,
     // but either way we can add a DNS Push subscription to the server object.
     mDNS_snprintf(name, sizeof name, "%04x%04x", q->qtype, q->qclass);
     ConvertDomainNameToCString(&q->qname, &name[8]);
-    activity = dso_add_activity(server->connection, name, kDNSPushActivity_Subscription, q, mDNSNULL);
+    activity = dso_add_activity(serverSelected->connection, name, kDNSPushActivity_Subscription, q, mDNSNULL);
     if (activity == mDNSNULL)
     {
-        LogInfo("SubscribeToDNSPushNotificationServer: failed to add question %##s", &q->qname);
-        return mDNSNULL;
+        succeeded = mDNSfalse;
+        goto exit;
     }
+
     // If we're already connected, send the subscribe request immediately.
-    if (server->connectState == DNSPushServerConnected || server->connectState == DNSPushServerSessionEstablished)
+    if (serverSelected->connectState == DNSPushServerConnected ||
+        serverSelected->connectState == DNSPushServerSessionEstablished)
     {
-        DNSPushNotificationSendSubscriptionChange(mDNStrue, server->connection, q);
+        DNSPushSendSubscriptionChange(mDNStrue, serverSelected->connection, q);
     }
-    return server;
+
+    *outZone = zoneSelected;
+    zoneSelected = mDNSNULL;
+    *outServer = serverSelected;
+    serverSelected = mDNSNULL;
+
+exit:
+    // When dso_add_activity fails, release the reference we previously retained.
+    if (zoneSelected != mDNSNULL)
+    {
+        DNS_PUSH_RELEASE(zoneSelected, DNSPushZoneFinalize);
+    }
+    if (serverSelected != mDNSNULL)
+    {
+        DNS_PUSH_RELEASE(serverSelected, DNSPushServerFinalize);
+    }
+    return succeeded;
 }
 
-mDNSexport void DiscoverDNSPushNotificationServer(mDNS *m, DNSQuestion *q)
+mDNSexport void DiscoverDNSPushServer(mDNS *m, DNSQuestion *q)
 {
-    LogInfo("DiscoverDNSPushNotificationServer: StartGetZoneData for %##s (%s)", q->qname.c, DNSTypeName(q->qtype));
     q->ThisQInterval = LLQ_POLL_INTERVAL + mDNSRandom(LLQ_POLL_INTERVAL/10);    // Retry in approx 15 minutes
     q->LastQTime     = m->timenow;
     SetNextQueryTime(m, q);
     if (q->nta) CancelGetZoneData(m, q->nta);
-    q->nta = StartGetZoneData(m, &q->qname, ZoneServiceDNSPush, DNSPushNotificationGotZoneData, q);
+    q->nta = StartGetZoneData(m, &q->qname, ZoneServiceDNSPush, DNSPushGotZoneData, q);
     q->state = LLQ_DNSPush_ServerDiscovery;
+    if (q->nta != mDNSNULL)
+    {
+        q->nta->question.request_id = q->request_id;
+    }
+
+    LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT, "[R%u->Q%u->subQ%u] Starting DNS push server discovery - "
+        "qname: " PRI_DM_NAME ", qtype: " PUB_S ".", q->request_id, mDNSVal16(q->TargetQID),
+        q->nta != mDNSNULL ? mDNSVal16(q->nta->question.TargetQID) : 0, DM_NAME_PARAM(&q->qname),
+        DNSTypeName(q->qtype));
 }
 
-mDNSexport void UnSubscribeToDNSPushNotificationServer(mDNS *m, DNSQuestion *q)
+mDNSexport void UnsubscribeQuestionFromDNSPushServer(mDNS *const NONNULL m, DNSQuestion *const NONNULL q,
+                                                     const mDNSBool fallBackToLLQPoll)
 {
-    dso_activity_t *activity;
-    
-    if (q->dnsPushServer != mDNSNULL)
+    const DNSPushServer *const server = q->dnsPushServer;
+    dso_state_t *const dso = (server != mDNSNULL) ? server->connection : mDNSNULL;
+    const uint32_t qid = mDNSVal16(q->TargetQID);
+    const uint32_t server_serial = (server != mDNSNULL) ? server->serial : DNS_PUSH_SERVER_INVALID_SERIAL;
+    const uint32_t dso_serial = (dso != mDNSNULL) ? dso->serial : DSO_STATE_INVALID_SERIAL;
+
+    if (server == mDNSNULL || dso == mDNSNULL)
     {
-        if (q->dnsPushServer->connection != mDNSNULL)
+        // In theory, this should never happen because any outstanding query should have a DSO connection and a DSO
+        // server associated with it. However, bug report shows that some outstanding queries will have dangling
+        // question pointer which lead to user-after-free crash. Therefore, this function is called to scan through
+        // any active DSO query to reset the possible dangling pointer unconditionally, to avoid crash.
+        const uint32_t reset_count = dso_connections_reset_outstanding_query_context(q);
+        if (reset_count)
         {
-            if (q->dnsPushServer->connectState == DNSPushServerSessionEstablished ||
-                q->dnsPushServer->connectState == DNSPushServerConnected)
+            LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_ERROR, "[Q%u] Question is not associated with any DSO "
+                "connection, but DSO connection(s) have outstanding reference to it, resetting the reference - "
+                "reset_count: %u", qid, reset_count);
+        }
+        goto exit;
+    }
+
+    LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT,
+        "[Q%u->PushS%u->DSO%u] Unsubscribing question from the DNS push server - "
+        "server name: " PRI_DM_NAME ", connect state: " PUB_S ".", qid, server_serial, dso_serial,
+        DM_NAME_PARAM(&server->serverName), DNSPushServerConnectStateToString(server->connectState));
+
+    // Stop any active DSO query.
+    const uint32_t disassociated_count = dso_ignore_further_responses(dso, q);
+    if (disassociated_count != 0)
+    {
+        if (server->connectState != DNSPushServerConnected && server->connectState != DNSPushServerSessionEstablished)
+        {
+            LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_FAULT,
+                "[Q%u->PushS%u->DSO%u] Having unexpected outstanding queries while the DNS Push server is not in the connected or session established state - "
+                "server name: " PRI_DM_NAME ", connect state: " PUB_S " outstanding queries: %u.", qid, server_serial,
+                dso_serial, DM_NAME_PARAM(&server->serverName), DNSPushServerConnectStateToString(server->connectState),
+                disassociated_count);
+        }
+    }
+
+    if (dso->has_session)
+    {
+        // When we as a client has an established connection to the server, we will not have an established
+        // DSO session to the server until we receive an acknowledgment from the server. Therefore, only send
+        // subscription change if we have an established DSO session.
+        DNSPushSendSubscriptionChange(mDNSfalse, dso, q);
+    }
+
+    // Remove any activity associated with the question.
+    dso_activity_t *const activity = dso_find_activity(dso, mDNSNULL, kDNSPushActivity_Subscription, q);
+    if (activity != mDNSNULL)
+    {
+        dso_drop_activity(dso, activity);
+    }
+
+    // The cached answer added by the subscription above should be changed back to a regular one, which ages according
+    // to the original TTL specified by the DNS push server.
+    mDNS_CheckLock(m);
+    CacheGroup *const cache_group = CacheGroupForName(m, q->qnamehash, &q->qname);
+    if (cache_group == mDNSNULL)
+    {
+        goto exit;
+    }
+
+    for (CacheRecord *cache_record = cache_group->members; cache_record != mDNSNULL; cache_record = cache_record->next)
+    {
+        if (!SameNameCacheRecordAnswersQuestion(cache_record, q))
+        {
+            continue;
+        }
+
+        // When a subscription is canceled, the added record will be removed immediately from the cache.
+        cache_record->DNSPushSubscribed = mDNSfalse;
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT,
+            "[Q%u->PushS%u->DSO%u] Removing record from the cache due to the unsubscribed activity - "
+            "qname: " PRI_DM_NAME ", qtype: " PUB_S ", TTL: %us.", qid, server_serial, dso_serial,
+            DM_NAME_PARAM(&q->qname), DNSTypeName(q->qtype), cache_record->resrec.rroriginalttl);
+        mDNS_PurgeCacheResourceRecord(m, cache_record);
+    }
+
+exit:
+    // Release the question's reference to the DNS push zone and the DNS push server.
+    ReleaseDNSPushZoneAndServerForQuestion(q);
+    // If the question is still active when unsubscription happens, it falls back to LLQ poll.
+    if (fallBackToLLQPoll)
+    {
+        // Since the question loses its DNSPushServer, it cannot use DNS push, so fall back to regular unicast
+        // DNS(LLQ Poll).
+        StartLLQPolling(m, q);
+    }
+    return;
+}
+
+mDNSexport void UnsubscribeAllQuestionsFromDNSPushServer(mDNS *const NONNULL m, DNSPushServer *const NONNULL server)
+{
+    for (DNSQuestion *q = m->Questions; q != mDNSNULL; q = q->next)
+    {
+        if (q->dnsPushServer != server)
+        {
+            continue;
+        }
+        // Since we are unsubscribing all questions' activities from the DNS push server, and some questions might still
+        // be active and waiting for the response, the questions should fall back to LLQ poll.
+        UnsubscribeQuestionFromDNSPushServer(m, q, mDNStrue);
+    }
+}
+
+// Update the duplicate question to the new primary question when the original primary question is being stopped.
+mDNSexport void
+DNSPushUpdateQuestionDuplicate(DNSQuestion *const NONNULL primary, DNSQuestion *const NONNULL duplicate)
+{
+    if (primary->dnsPushZone != mDNSNULL)
+    {
+        // Transfer the ownership of the DNS push zone.
+        duplicate->dnsPushZone   = primary->dnsPushZone;
+        DNS_PUSH_RETAIN(duplicate->dnsPushZone);
+        DNS_PUSH_RELEASE(primary->dnsPushZone, DNSPushZoneFinalize);
+        primary->dnsPushZone = mDNSNULL;
+    }
+    if (primary->dnsPushServer != mDNSNULL)
+    {
+        dso_state_t *const dso_state = primary->dnsPushServer->connection;
+        if (dso_state)
+        {
+            // Update the outstanding query context from the old primary being stopped to the new primary.
+            dso_update_outstanding_query_context(dso_state, primary, duplicate);
+
+            // Also update the context of the dso_activity_t since we are replacing the original primary question with
+            // the new one(which is previously a duplicate of the primary question).
+            dso_activity_t *const activity = dso_find_activity(dso_state, mDNSNULL, kDNSPushActivity_Subscription,
+                primary);
+            if (activity != mDNSNULL)
             {
-                // Ignore any response we get to a pending subscribe.
-                dso_ignore_response(q->dnsPushServer->connection, q);
-                DNSPushNotificationSendSubscriptionChange(mDNSfalse, q->dnsPushServer->connection, q);
-            }
-            // activities linger even if we are not connected.
-            activity = dso_find_activity(q->dnsPushServer->connection, mDNSNULL, kDNSPushActivity_Subscription, q);
-            if (activity != mDNSNULL) {
-                dso_drop_activity(q->dnsPushServer->connection, activity);
+                activity->context = duplicate;
             }
         }
-        DNSPushReconcileConnection(m, q);
+
+        // Transfer the ownership of the DNS push server.
+        duplicate->dnsPushServer = primary->dnsPushServer;
+        DNS_PUSH_RETAIN(duplicate->dnsPushServer);
+        DNS_PUSH_RELEASE(primary->dnsPushServer, DNSPushServerFinalize);
+        primary->dnsPushServer = mDNSNULL;
     }
-    // We let the DSO Idle mechanism clean up the connection to the server.
 }
+
+mDNSlocal const char *DNSPushServerConnectStateToString(const DNSPushServer_ConnectState state)
+{
+#define CASE_TO_STR(s) case s: return (#s)
+    switch (state)
+    {
+        CASE_TO_STR(DNSPushServerDisconnected);
+        CASE_TO_STR(DNSPushServerConnectFailed);
+        CASE_TO_STR(DNSPushServerConnectionInProgress);
+        CASE_TO_STR(DNSPushServerConnected);
+        CASE_TO_STR(DNSPushServerSessionEstablished);
+        CASE_TO_STR(DNSPushServerNoDNSPush);
+    }
+#undef CASE_TO_STR
+    LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_FAULT, "Invalid DNSPushServer_ConnectState - state: %u", state);
+    return "<INVALID DNSPushServer_ConnectState>";
+}
+
 #endif // MDNSRESPONDER_SUPPORTS(COMMON, DNS_PUSH)
 
-#if COMPILER_LIKES_PRAGMA_MARK
-#pragma mark -
-#endif
+mDNSlocal const char *LLQStateToString(const LLQ_State state)
+{
+#define CASE_TO_STR(s) case s: return (#s)
+    switch (state)
+    {
+        CASE_TO_STR(LLQ_Invalid);
+        CASE_TO_STR(LLQ_Init);
+        CASE_TO_STR(LLQ_DNSPush_ServerDiscovery);
+        CASE_TO_STR(LLQ_DNSPush_Connecting);
+        CASE_TO_STR(LLQ_DNSPush_Established);
+        CASE_TO_STR(LLQ_InitialRequest);
+        CASE_TO_STR(LLQ_SecondaryRequest);
+        CASE_TO_STR(LLQ_Established);
+        CASE_TO_STR(LLQ_Poll);
+        MDNS_COVERED_SWITCH_DEFAULT:
+            break;
+    }
+#undef CASE_TO_STR
+    LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_FAULT, "Invalid LLQ_State - state: %u", state);
+    return "<INVALID LLQ_State>";
+}
+
+// MARK: -
 #else // !UNICAST_DISABLED
 
 mDNSexport const domainname *GetServiceTarget(mDNS *m, AuthRecord *const rr)
@@ -6413,7 +7242,7 @@ mDNSexport mStatus mDNS_SetSecretForDomain(mDNS *m, DomainAuthInfo *info, const 
     return mStatus_UnsupportedErr;
 }
 
-mDNSexport domainname  *uDNS_GetNextSearchDomain(mDNSInterfaceID InterfaceID, mDNSs8 *searchIndex, mDNSBool ignoreDotLocal)
+mDNSexport domainname  *uDNS_GetNextSearchDomain(mDNSInterfaceID InterfaceID, int *searchIndex, mDNSBool ignoreDotLocal)
 {
     (void) InterfaceID;
     (void) searchIndex;
@@ -6521,19 +7350,19 @@ mDNSexport mDNSBool IsGetZoneDataQuestion(DNSQuestion *q)
     return mDNSfalse;
 }
 
-mDNSexport void SubscribeToDNSPushNotificationServer(mDNS *m, DNSQuestion *q)
+mDNSexport void SubscribeToDNSPushServer(mDNS *m, DNSQuestion *q)
 {
     (void)m;
     (void)q;
 }
 
-mDNSexport void UnSubscribeToDNSPushNotificationServer(mDNS *m, DNSQuestion *q)
+mDNSexport void UnsubscribeQuestionFromDNSPushServer(mDNS *m, DNSQuestion *q)
 {
     (void)m;
     (void)q;
 }
 
-mDNSexport void DiscoverDNSPushNotificationServer(mDNS *m, DNSQuestion *q)
+mDNSexport void DiscoverDNSPushServer(mDNS *m, DNSQuestion *q)
 {
     (void)m;
     (void)q;

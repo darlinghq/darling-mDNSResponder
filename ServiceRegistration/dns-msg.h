@@ -1,12 +1,12 @@
 /* dns-msg.h
  *
- * Copyright (c) 2018, 2019 Apple Computer, Inc. All rights reserved.
+ * Copyright (c) 2018-2023 Apple Inc. All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
  *
- *     http://www.apache.org/licenses/LICENSE-2.0
+ *     https://www.apache.org/licenses/LICENSE-2.0
  *
  * Unless required by applicable law or agreed to in writing, software
  * distributed under the License is distributed on an "AS IS" BASIS,
@@ -58,6 +58,8 @@ struct dns_name_pointer {
     int length;
 };
 
+typedef struct srpk_back_pointer srpk_back_pointer_t;
+
 typedef struct dns_towire_state dns_towire_state_t;
 struct dns_towire_state {
     dns_wire_t *NULLABLE message;
@@ -65,7 +67,8 @@ struct dns_towire_state {
     uint8_t *NONNULL lim;
     uint8_t *NULLABLE p_rdlength;
     uint8_t *NULLABLE p_opt;
-    uint16_t line, outer_line;
+    srpk_back_pointer_t *NULLABLE back_pointers;
+    int line, outer_line;
     bool truncated : 1;
     unsigned int error : 31;
 };
@@ -92,7 +95,7 @@ struct dns_label {
 typedef struct dns_rdata_txt dns_rdata_txt_t;
 struct dns_rdata_txt {
     uint8_t len;
-    char *NONNULL data;
+    uint8_t *NULLABLE data;
 };
 
 typedef struct dns_rdata_unparsed dns_rdata_unparsed_t;
@@ -102,9 +105,10 @@ struct dns_rdata_unparsed {
 };
 
 typedef struct dns_rdata_single_name dns_rdata_ptr_t;
+typedef struct dns_rdata_single_name dns_rdata_ns_t;
 typedef struct dns_rdata_single_name dns_rdata_cname_t;
 struct dns_rdata_single_name {
-    dns_label_t *NONNULL name;
+    dns_label_t *NULLABLE name;
 };
 
 typedef struct dns_rdata_srv dns_rdata_srv_t;
@@ -125,9 +129,9 @@ struct dns_rdata_sig {
     uint32_t inception;
     uint16_t key_tag;
     dns_label_t *NONNULL signer;
-    int start;
-    int len;
-    uint8_t *NONNULL signature;
+    unsigned start;
+    unsigned len;
+    uint8_t *NULLABLE signature;
 };
 
 typedef struct dns_rdata_key dns_rdata_key_t;
@@ -135,13 +139,24 @@ struct dns_rdata_key {
     uint16_t flags;
     uint8_t protocol;
     uint8_t algorithm;
-    int len;
-    uint8_t *NONNULL key;
+    unsigned len;
+    uint8_t *NULLABLE key;
+};
+
+typedef struct dns_rdata_soa dns_rdata_soa_t;
+struct dns_rdata_soa {
+    dns_label_t *NONNULL mname;
+    dns_label_t *NONNULL rname;
+    uint32_t serial;
+    uint32_t refresh;
+    uint32_t retry;
+    uint32_t expire;
+    uint32_t minimum;
 };
 
 typedef struct dns_rr dns_rr_t;
 struct dns_rr {
-    dns_label_t *NONNULL name;
+    dns_label_t *NULLABLE name;
     uint16_t type;
     uint16_t qclass;
     uint32_t ttl;
@@ -149,12 +164,14 @@ struct dns_rr {
         dns_rdata_unparsed_t unparsed;
         dns_rdata_ptr_t ptr;
         dns_rdata_cname_t cname;
+        dns_rdata_ns_t ns;
         struct in_addr a;
         struct in6_addr aaaa;
         dns_rdata_srv_t srv;
         dns_rdata_txt_t txt;
         dns_rdata_sig_t sig;
         dns_rdata_key_t key;
+        dns_rdata_soa_t soa;
     } data;
 };
 
@@ -169,12 +186,13 @@ struct dns_edns0 {
 typedef struct dns_message dns_message_t;
 struct dns_message {
     int ref_count;
-    int qdcount, ancount, nscount, arcount;
+    unsigned qdcount, ancount, nscount, arcount;
     dns_rr_t *NULLABLE questions;
     dns_rr_t *NULLABLE answers;
     dns_rr_t *NULLABLE authority;
     dns_rr_t *NULLABLE additional;
     dns_edns0_t *NULLABLE edns0;
+    uint16_t *NULLABLE offsets;
 };
 
 // Masks for bitfield data
@@ -233,7 +251,7 @@ struct dns_message {
 #define dns_rcode_nxrrset      8 // [RFC2136] RR Set that should exist does not
 #define dns_rcode_notauth      9 // [RFC2136] Server Not Authoritative for zone, or [RFC2845] Not Authorized
 #define dns_rcode_notzone     10 // [RFC2136] Name not contained in zone
-#define dns_rcode_dsotypeni   11 // [RFCTBD draft-ietf-dnsop-session-signal] DSO-Type Not Implemented
+#define dns_rcode_dsotypeni   11 // [RFC8490] DSO-Type Not Implemented
 #define dns_rcode_badvers     16 // [RFC6891] Bad OPT Version, or [RFC2845] TSIG Signature Failure
 #define dns_rcode_badkey      17 // [RFC2845] Key not recognized
 #define dns_rcode_badtime     18 // [RFC2845] Signature out of time window
@@ -248,6 +266,8 @@ struct dns_message {
 #define dns_qclass_hesiod      4 // [MIT Project Athena Technical Plan] Hesiod service
 #define dns_qclass_none      254 // [RFC2136] NONE (delete, or not in use)
 #define dns_qclass_any       255 // [RFC1035] ANY (wildcard)
+
+#define dns_invalid_rr         0 // If it's zero, rr is invalid.
 
 #define dns_rrtype_a           1 // [RFC1035] a host address
 #define dns_rrtype_ns          2 // [RFC1035] an authoritative name server
@@ -310,6 +330,9 @@ struct dns_message {
 #define dns_rrtype_cdnskey    60 // [RFC7344]   DNSKEY(s) the Child wants reflected in DS
 #define dns_rrtype_openpgpkey 61 // [RFC7929]   OpenPGP Key
 #define dns_rrtype_csync      62 // [RFC7477] Child-To-Parent Synchronization
+#define dns_rrtype_zonemd     63 // [RFC8976]
+#define dns_rrtype_svcb       64 // [RFC9460]
+#define dns_rrtype_https      65 // [RFC9460]
 #define dns_rrtype_spf        99 // [RFC7208]
 #define dns_rrtype_uinfo     100 // [IANA-Reserved]
 #define dns_rrtype_uid       101 // [IANA-Reserved]
@@ -332,6 +355,9 @@ struct dns_message {
 #define dns_rrtype_caa       257 // Certification Authority Restriction [RFC6844]
 #define dns_rrtype_avc       258 // Application Visibility and Control [Wolfgang_Riedel]
 #define dns_rrtype_doa       259 // Digital Object Architecture [draft-durand-doa-over-dns]
+#define dns_rrtype_amtrelay  260 // [RFC8777]
+#define dns_rrtype_ta      32768 // Trust authorities [Sam Weiler]
+#define dns_rrtype_dlv     32769 // [RFC8749]
 
 #define dns_opt_llq            1 // On-hold [http://files.dns-sd.org/draft-sekar-dns-llq.txt]
 #define dns_opt_update_lease   2 // On-hold [http://files.dns-sd.org/draft-sekar-dns-ul.txt]
@@ -347,6 +373,7 @@ struct dns_message {
 #define dns_opt_padding       12 // [RFC7830]
 #define dns_opt_chain         13 // [RFC7901]
 #define dns_opt_key_tag       14 // [RFC8145]
+#define dns_opt_srp_serial 65186 // ???
 
 // towire.c:
 
@@ -375,6 +402,9 @@ void dns_u16_to_wire_(dns_towire_state_t *NONNULL txn, uint16_t val, int line);
 void dns_u32_to_wire_(dns_towire_state_t *NONNULL txn, uint32_t val, int line);
 #define dns_u32_to_wire(txn, val) dns_u32_to_wire_(txn, val, __LINE__)
 
+void dns_u64_to_wire_(dns_towire_state_t *NONNULL txn, uint64_t val, int line);
+#define dns_u64_to_wire(txn, val) dns_u64_to_wire_(txn, val, __LINE__)
+
 void dns_ttl_to_wire_(dns_towire_state_t *NONNULL txn, int32_t val, int line);
 #define dns_ttl_to_wire(txn, val) dns_ttl_to_wire_(txn, val, __LINE__)
 
@@ -390,10 +420,12 @@ void dns_rdata_a_to_wire_(dns_towire_state_t *NONNULL txn, const char *NONNULL i
 void dns_rdata_aaaa_to_wire_(dns_towire_state_t *NONNULL txn, const char *NONNULL ip_address, int line);
 #define dns_rdata_aaaa_to_wire(txn, ip_address) dns_rdata_aaaa_to_wire_(txn, ip_address, __LINE__)
 
+uint16_t dns_key_tag_compute(ssize_t rdlen, uint8_t *NONNULL rdata);
+
 uint16_t dns_rdata_key_to_wire_(dns_towire_state_t *NONNULL txn,
                                 unsigned key_type,
                                 unsigned name_type,
-                                unsigned signatory,
+                                uint8_t signatory,
                                 srp_key_t *NONNULL key, int line);
 #define dns_rdata_key_to_wire(txn, key_type, name_type, signatory, key) \
     dns_rdata_key_to_wire_(txn, key_type, name_type, signatory, key, __LINE__)
@@ -406,7 +438,7 @@ void dns_rdata_raw_data_to_wire_(dns_towire_state_t *NONNULL txn,
 #define dns_rdata_raw_data_to_wire(txn, raw_data, length) dns_rdata_raw_data_to_wire_(txn, raw_data, length, __LINE__)
 
 void dns_edns0_header_to_wire_(dns_towire_state_t *NONNULL txn,
-                               int mtu, int xrcode, int version, int DO, int line);
+                               uint16_t mtu, uint8_t xrcode, uint8_t version, bool DO, int line);
 #define dns_edns0_header_to_wire(txn, mtu, xrcode, version, DO) \
     dns_edns0_header_to_wire_(txn, mtu, xrcode, version, DO, __LINE__)
 
@@ -419,33 +451,46 @@ void dns_edns0_option_end_(dns_towire_state_t *NONNULL txn, int line);
 void dns_sig0_signature_to_wire_(dns_towire_state_t *NONNULL txn,
                                  srp_key_t *NONNULL key, uint16_t key_tag,
                                  dns_name_pointer_t *NONNULL signer, const char *NONNULL signer_hostname,
-                                 const char *NONNULL signer_domain, int line);
-#define dns_sig0_signature_to_wire(txn, key, key_tag, signer, signer_hostname, signer_domain) \
-    dns_sig0_signature_to_wire_(txn, key, key_tag, signer, signer_hostname, signer_domain, __LINE__)
+                                 const char *NONNULL signer_domain, uint32_t timenow, int line);
+#define dns_sig0_signature_to_wire(txn, key, key_tag, signer, signer_hostname, signer_domain, timenow) \
+    dns_sig0_signature_to_wire_(txn, key, key_tag, signer, signer_hostname, signer_domain, timenow, __LINE__)
 
 int dns_send_to_server(dns_transaction_t *NONNULL txn,
                        const char *NONNULL anycast_address, uint16_t port,
                        dns_response_callback_t NONNULL callback);
 
 // fromwire.c:
-dns_label_t *NULLABLE dns_label_parse(const uint8_t *NONNULL buf, unsigned mlen, unsigned *NONNULL offp);
+#define dns_label_create(ret, data, len) dns_label_create_(ret, data, len, __FILE__, __LINE__)
+bool dns_label_create_(dns_label_t *NULLABLE *NONNULL ret, const char *NONNULL data, uint8_t len,
+                       const char *NONNULL file, int line);
+#define dns_label_parse(buf, mlen, offp) dns_label_parse_(buf, mlen, offp, __FILE__, __LINE__)
+dns_label_t *NULLABLE dns_label_parse_(const uint8_t *NONNULL buf, unsigned mlen, unsigned *NONNULL offp,
+                                       const char *NONNULL file, int line);
 bool dns_opt_parse(dns_edns0_t *NONNULL *NULLABLE ret, dns_rr_t *NONNULL rrset);
-bool dns_name_parse(dns_label_t *NONNULL *NULLABLE ret, const uint8_t *NONNULL buf, unsigned len,
-                    unsigned *NONNULL offp, unsigned base);
+#define dns_name_parse(ret, buf, len, offp, base) dns_name_parse_(ret, buf, len, offp, base, __FILE__, __LINE__)
+bool dns_name_parse_(dns_label_t *NONNULL *NULLABLE ret, const uint8_t *NONNULL buf, unsigned len,
+                     unsigned *NONNULL offp, unsigned base, const char *NONNULL file, int line);
 bool dns_u8_parse(const uint8_t *NONNULL buf, unsigned len, unsigned *NONNULL offp, uint8_t *NONNULL ret);
 bool dns_u16_parse(const uint8_t *NONNULL buf, unsigned len, unsigned *NONNULL offp, uint16_t *NONNULL ret);
 bool dns_u32_parse(const uint8_t *NONNULL buf, unsigned len, unsigned *NONNULL offp, uint32_t *NONNULL ret);
-bool dns_rdata_parse_data(dns_rr_t *NONNULL rr, const uint8_t *NONNULL buf, unsigned *NONNULL offp,
-                          unsigned target, unsigned rdlen, unsigned rrstart);
-bool dns_rr_parse(dns_rr_t *NONNULL rrset,
-                  const uint8_t *NONNULL buf, unsigned len, unsigned *NONNULL offp, bool rrdata_permitted);
+bool dns_u64_parse(const uint8_t *NONNULL buf, unsigned len, unsigned *NONNULL offp, uint64_t *NONNULL ret);
+size_t dns_rdata_dump_to_buf(dns_rr_t *NONNULL rr, char *NONNULL buf, size_t bufsize);
+#define dns_rdata_parse_data(rr, buf, offp, target, rdlen, rrstart) \
+    dns_rdata_parse_data_(rr, buf, offp, target, rdlen, rrstart, __FILE__, __LINE__)
+bool dns_rdata_parse_data_(dns_rr_t *NONNULL rr, const uint8_t *NONNULL buf, unsigned *NONNULL offp,
+                           unsigned target, uint16_t rdlen, unsigned rrstart, const char *NONNULL file, int line);
+#define dns_rr_parse(rrset, buf, len, offp, rrdata_permitted, dump_to_stderr) \
+    dns_rr_parse_(rrset, buf, len, offp, rrdata_permitted, dump_to_stderr, __FILE__, __LINE__)
+bool dns_rr_parse_(dns_rr_t *NONNULL rrset, const uint8_t *NONNULL buf, unsigned len, unsigned *NONNULL offp,
+                   bool rrdata_permitted, bool dump_to_stderr, const char *NONNULL file, int line);
 void dns_name_free(dns_label_t *NONNULL name);
 void dns_rrdata_free(dns_rr_t *NONNULL rr);
-void dns_message_free(dns_message_t *NONNULL message);
-bool dns_rdata_parse_data(dns_rr_t *NONNULL rr, const uint8_t *NONNULL buf, unsigned *NONNULL offp,
-                          unsigned target, unsigned rdlen, unsigned rrstart);
-bool dns_wire_parse(dns_message_t *NONNULL *NULLABLE ret, dns_wire_t *NONNULL message, unsigned len);
-bool dns_names_equal(dns_label_t *NONNULL name1, dns_label_t *NONNULL name2);
+void dns_message_free(dns_message_t *NULLABLE message);
+#define dns_wire_parse(ret, message, len, dump_to_stderr) \
+    dns_wire_parse_(ret, message, len, dump_to_stderr, __FILE__, __LINE__)
+bool dns_wire_parse_(dns_message_t *NONNULL *NULLABLE ret, dns_wire_t *NONNULL message, unsigned len,
+                     bool dump_to_stderr, const char *NONNULL FILE, int line);
+bool dns_names_equal(dns_label_t *NULLABLE name1, dns_label_t *NULLABLE name2);
 
 // wireutils.c
 dns_name_t *NULLABLE dns_name_copy(dns_name_t *NONNULL original);
@@ -459,16 +504,80 @@ void dns_concatenate_name_to_wire_(dns_towire_state_t *NONNULL towire,
     dns_concatenate_name_to_wire_(txn, labels_prefix, prefix, suffix, __LINE__)
 
 const char *NONNULL dns_name_print_to_limit(dns_name_t *NONNULL name, dns_name_t *NULLABLE limit, char *NULLABLE buf,
-                                            int bufmax);
-const char *NONNULL dns_name_print(dns_name_t *NONNULL name, char *NONNULL buf, int bufmax);
+                                            size_t bufmax);
+const char *NONNULL dns_name_print(dns_name_t *NONNULL name, char *NONNULL buf, size_t bufmax);
 bool dns_labels_equal(const char *NONNULL label1, const char *NONNULL label2, size_t len);
 bool dns_names_equal_text(dns_label_t *NONNULL name1, const char *NONNULL name2);
 size_t dns_name_wire_length(dns_label_t *NONNULL name);
 size_t dns_name_to_wire_canonical(uint8_t *NONNULL buf, size_t max, dns_label_t *NONNULL name);
 dns_name_t *NULLABLE dns_pres_name_parse(const char *NONNULL pname);
-dns_name_t *NULLABLE dns_name_subdomain_of(dns_name_t *NONNULL name, dns_name_t *NONNULL domain);
+dns_name_t *NULLABLE dns_name_subdomain_of(dns_name_t *NULLABLE name, dns_name_t *NULLABLE domain);
 const char *NONNULL dns_rcode_name(int rcode);
 bool dns_keys_rdata_equal(dns_rr_t *NONNULL key1, dns_rr_t *NONNULL key2);
+void dns_txt_data_print(char *NONNULL txt_buf, size_t buf_size, uint16_t txt_length, uint8_t *NONNULL txt_data);
+bool dns_rrs_equal(dns_rr_t *NONNULL a, dns_rr_t *NONNULL b, bool rdata_present);
+bool dns_rr_to_wire(dns_towire_state_t *NONNULL towire, dns_rr_t *NONNULL rr, bool question);
+void dns_message_rrs_to_wire(dns_towire_state_t *NONNULL towire, dns_message_t *NONNULL message);
+
+/*!
+ *  @brief
+ *      Check if the IPv4 address represented by a 4-byte array is a link-local address.
+ *
+ *  @param bytes
+ *      A bytes array whose length is 4, which represents an IPv4 address in the network byte order.
+ *
+ *  @result
+ *      True if the IPv4 address is a link-local address, otherwise, false.
+ */
+static inline bool is_ipv4_bytes_link_local(const uint8_t bytes[static const 4])
+{
+    return bytes[0] == 169 && bytes[1] == 254;
+}
+
+/*!
+ *  @brief
+ *      Check if the IPv4 address represented by a 4-byte array is a loopback address.
+ *
+ *  @param bytes
+ *      A bytes array whose length is 4, which represents an IPv4 address in the network byte order.
+ *
+ *  @result
+ *      True if the IPv4 address is a loopback address, otherwise, false.
+ */
+static inline bool is_ipv4_bytes_loopback(const uint8_t bytes[static const 4])
+{
+    return bytes[0] == 127;
+}
+
+/*!
+ *  @brief
+ *      Check if the IPv4 address represented by a pointer to struct in_addr is a link-local address.
+ *
+ *  @param addr
+ *      A pointer to struct in_addr structure.
+ *
+ *  @result
+ *      True if the IPv4 address is a link-local address, otherwise, false.
+ */
+static inline bool is_in_addr_link_local(const struct in_addr *const NONNULL addr)
+{
+    return is_ipv4_bytes_link_local((const uint8_t *)&addr->s_addr);
+}
+
+/*!
+ *  @brief
+ *      Check if the IPv4 address represented by a pointer to struct in_addr is a loopback address.
+ *
+ *  @param addr
+ *      A pointer to struct in_addr structure.
+ *
+ *  @result
+ *      True if the IPv4 address is a loopback address, otherwise, false.
+ */
+static inline bool is_in_addr_loopback(const struct in_addr *const NONNULL addr)
+{
+    return is_ipv4_bytes_loopback((const uint8_t *)&addr->s_addr);
+}
 
 #endif // _DNS_MSG_H
 

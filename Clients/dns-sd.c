@@ -1,6 +1,6 @@
 /* -*- Mode: C; tab-width: 4; c-file-style: "bsd"; c-basic-offset: 4; fill-column: 108; indent-tabs-mode: nil; -*-
  *
- * Copyright (c) 2002-2020 Apple Inc. All rights reserved.
+ * Copyright (c) 2002-2025 Apple Inc. All rights reserved.
  *
  * Disclaimer: IMPORTANT:  This Apple software is supplied to you by Apple Inc.
  * ("Apple") in consideration of your agreement to the following terms, and your
@@ -61,16 +61,14 @@
 #include <stdio.h>          // For stdout, stderr
 #include <stdlib.h>         // For exit()
 #include <string.h>         // For strlen(), strcpy()
+#include <stdarg.h>         // For va_start, va_arg, va_end, etc.
 #include <errno.h>          // For errno, EINTR
 #include <time.h>
 #include <sys/types.h>      // For u_char
-#ifdef APPLE_OSX_mDNSResponder
-#include <inttypes.h>       // For PRId64
-#endif // APPLE_OSX_mDNSResponder
 
-#if APPLE_OSX_mDNSResponder
-#include <xpc/xpc.h>
-#include "xpc_clients.h"
+
+#ifndef __printflike
+    #define __printflike(A, B)
 #endif
 
 #ifdef _WIN32
@@ -78,7 +76,9 @@
     #include <ws2tcpip.h>
     #include <Iphlpapi.h>
     #include <process.h>
+    #include <stdint.h>
 typedef int pid_t;
+typedef int suseconds_t;
     #define getpid     _getpid
     #define strcasecmp _stricmp
     #define snprintf   _snprintf
@@ -89,55 +89,6 @@ static const char kFilePathSep = '\\';
     #if !defined(IFNAMSIZ)
      #define IFNAMSIZ 16
     #endif
-    #define if_nametoindex if_nametoindex_win
-    #define if_indextoname if_indextoname_win
-
-typedef PCHAR (WINAPI * if_indextoname_funcptr_t)(ULONG index, PCHAR name);
-typedef ULONG (WINAPI * if_nametoindex_funcptr_t)(PCSTR name);
-
-unsigned if_nametoindex_win(const char *ifname)
-{
-    HMODULE library;
-    unsigned index = 0;
-
-    // Try and load the IP helper library dll
-    if ((library = LoadLibrary(TEXT("Iphlpapi")) ) != NULL )
-    {
-        if_nametoindex_funcptr_t if_nametoindex_funcptr;
-
-        // On Vista and above there is a Posix like implementation of if_nametoindex
-        if ((if_nametoindex_funcptr = (if_nametoindex_funcptr_t) GetProcAddress(library, "if_nametoindex")) != NULL )
-        {
-            index = if_nametoindex_funcptr(ifname);
-        }
-
-        FreeLibrary(library);
-    }
-
-    return index;
-}
-
-char * if_indextoname_win( unsigned ifindex, char *ifname)
-{
-    HMODULE library;
-    char * name = NULL;
-
-    // Try and load the IP helper library dll
-    if ((library = LoadLibrary(TEXT("Iphlpapi")) ) != NULL )
-    {
-        if_indextoname_funcptr_t if_indextoname_funcptr;
-
-        // On Vista and above there is a Posix like implementation of if_indextoname
-        if ((if_indextoname_funcptr = (if_indextoname_funcptr_t) GetProcAddress(library, "if_indextoname")) != NULL )
-        {
-            name = if_indextoname_funcptr(ifindex, ifname);
-        }
-
-        FreeLibrary(library);
-    }
-
-    return name;
-}
 
 static size_t _sa_len(const struct sockaddr *addr)
 {
@@ -147,6 +98,46 @@ static size_t _sa_len(const struct sockaddr *addr)
 }
 
 #   define SA_LEN(addr) (_sa_len(addr))
+
+typedef void (WINAPI* SystemTimeFunc)(LPFILETIME);
+
+static const uint64_t epoch_diff = (UINT64)11644473600000000ULL;
+static SystemTimeFunc fpTimeFunc;
+
+int gettimeofday(struct timeval* tp, struct timezone* tzp)
+{
+    FILETIME ft;
+    UINT64 us;
+
+    if (!fpTimeFunc)
+    {
+        /* available on Windows 7 */
+        fpTimeFunc = GetSystemTimeAsFileTime;
+
+        HMODULE hKernel32 = LoadLibraryW(L"kernel32.dll");
+        if (hKernel32)
+        {
+            FARPROC fp;
+
+            /* available on Windows 8+ */
+            fp = GetProcAddress(hKernel32, "GetSystemTimePreciseAsFileTime");
+            if (fp)
+            {
+                fpTimeFunc = (SystemTimeFunc)fp;
+            }
+        }
+    }
+
+    fpTimeFunc(&ft);
+
+    us = (((uint64_t)ft.dwHighDateTime << 32) | (uint64_t)ft.dwLowDateTime) / 10;
+    us -= epoch_diff;
+
+    tp->tv_sec = (long)(us / 1000000);
+    tp->tv_usec = (long)(us % 1000000);
+
+    return 0;
+}
 
 #else
     #include <unistd.h>         // For getopt() and optind
@@ -173,8 +164,8 @@ static const char kFilePathSep = '/';
 #undef _DNS_SD_LIBDISPATCH
 #endif
 #include "dns_sd.h"
-#include "dns_sd_private.h"
 #include "ClientCommon.h"
+#include "SCCSVersioning.h"
 
 
 #if TEST_NEW_CLIENTSTUB
@@ -232,10 +223,10 @@ static DNSServiceRef sc1, sc2, sc3;     // DNSServiceRefs for kDNSServiceFlagsSh
 static int num_printed;
 static char addtest = 0;
 static DNSRecordRef record = NULL;
-static char myhinfoW[14] = "\002PC\012Windows XP";
-static char myhinfoX[ 9] = "\003Mac\004OS X";
-static char updatetest[3] = "\002AA";
-static char bigNULL[8192];  // 8K is maximum rdata we support
+static char MDNS_NONSTRING myhinfoW[14] = "\002PC\012Windows XP";
+static char MDNS_NONSTRING myhinfoX[ 9] = "\003Mac\004OS X";
+static char MDNS_NONSTRING updatetest[3] = "\002AA";
+static char bigNULL[8192];       // 8K is maximum rdata we support
 static int exitTimeout;          // If nonzero, we exit immediately if kDNSServiceFlagsMoreComing is not set, and after that many seconds otherwise.
 static int exitWhenNoMoreComing; // If true, then when we get a callback with the kDNSServiceFlagsMoreComing bit clear, exit after printing the result.
 
@@ -472,6 +463,28 @@ static DNSServiceProtocol GetProtocol(const char *s)
     else return(atoi(s));
 }
 
+static char
+DNSSECResultToCharRepresentation(const DNSServiceFlags flags)
+{
+    char dnssec_result;
+    if ((flags & kDNSServiceFlagsValidate) == 0)
+    {
+        dnssec_result = ' ';
+    }
+    else if ((flags & kDNSServiceFlagsSecure) == kDNSServiceFlagsSecure)
+    {
+        dnssec_result = 'S';
+    }
+    else if ((flags & kDNSServiceFlagsInsecure) == kDNSServiceFlagsInsecure)
+    {
+        dnssec_result = 'I';
+    }
+    else
+    {
+        dnssec_result = 'E';
+    }
+    return dnssec_result;
+}
 
 //*************************************************************************************************************
 // Sample callback functions for each of the operation types
@@ -510,13 +523,13 @@ static void FormatTime(unsigned long te, unsigned char *buf, int bufsize)
 {
     struct tm tmTime;
 #ifdef _WIN32
-	__time32_t t = (__time32_t) te;
-	_gmtime32_s(&tmTime, &t);
+    __time32_t t = (__time32_t) te;
+    _gmtime32_s(&tmTime, &t);
 #else
     // Time since epoch : strftime takes "tm". Convert seconds to "tm" using
     // gmtime_r first and then use strftime
-	time_t t = (time_t)te;
-	gmtime_r(&t, &tmTime);
+    time_t t = (time_t)te;
+    gmtime_r(&t, &tmTime);
 #endif
     strftime((char *)buf, bufsize, "%Y%m%d%H%M%S", &tmTime);
 }
@@ -537,15 +550,13 @@ static void print_usage(const char *arg0, int print_all)
     fprintf(stderr, "%s -X udp/tcp/udptcp <IntPort> <ExtPort> <TTL>           (NAT Port Mapping)\n", arg0);
     fprintf(stderr, "%s -H                               (Print usage for complete command list)\n", arg0);
     fprintf(stderr, "%s -V            (Get version of currently running daemon / system service)\n", arg0);
-#ifdef APPLE_OSX_mDNSResponder
-    fprintf(stderr, "%s -O [-compress|-stdout](Dump the state of mDNSResponder to file / STDOUT)\n", arg0);
-#endif // APPLE_OSX_mDNSResponder
 
     if (print_all)  // Print all available options for dns-sd tool.  Keep these in alphabetical order for easier maintenance.
     {
         fprintf(stderr, "\n");
         fprintf(stderr, "%s -A                              (Test Adding/Updating/Deleting a record)\n", arg0);
         fprintf(stderr, "%s -C <name> <rrtype> <rrclass>           (Query; reconfirming each result)\n", arg0);
+        fprintf(stderr, "%s -D                               (Set kDNSServiceFlagsEnableDNSSEC flag)\n", arg0);
         fprintf(stderr, "%s -I           (Test registering and then immediately updating TXT record)\n", arg0);
         fprintf(stderr, "%s -N                                     (Test adding a large NULL record)\n", arg0);
         fprintf(stderr, "%s -M              (Test creating a registration with multiple TXT records)\n", arg0);
@@ -553,6 +564,7 @@ static void print_usage(const char *arg0, int print_all)
         fprintf(stderr, "%s -T                                    (Test creating a large TXT record)\n", arg0);
         fprintf(stderr, "%s -U                                          (Test updating a TXT record)\n", arg0);
         fprintf(stderr, "%s -ble                                  (Use kDNSServiceInterfaceIndexBLE)\n", arg0);
+        fprintf(stderr, "%s -fmc                      (Force multicast--use mDNS even if not .local)\n", arg0);
         fprintf(stderr, "%s -i <Interface>         (Run dns-sd cmd on a specific interface (en0/en1)\n", arg0);
         fprintf(stderr, "%s -includep2p                        (Set kDNSServiceFlagsIncludeP2P flag)\n", arg0);
         fprintf(stderr, "%s -includeAWDL                      (Set kDNSServiceFlagsIncludeAWDL flag)\n", arg0);
@@ -561,6 +573,7 @@ static void print_usage(const char *arg0, int print_all)
         fprintf(stderr, "%s -lo                          (Run dns-sd cmd using local only interface)\n", arg0);
         fprintf(stderr, "%s -m                    (Exit when no more results are coming immediately)\n", arg0);
         fprintf(stderr, "%s -p2p                                  (Use kDNSServiceInterfaceIndexP2P)\n", arg0);
+        fprintf(stderr, "%s -sh                                    (Set kDNSServiceFlagsShared flag)\n", arg0);
         fprintf(stderr, "%s -t <seconds>                                      (Exit after <seconds>)\n", arg0);
         fprintf(stderr, "%s -tc                    (Set kDNSServiceFlagsBackgroundTrafficClass flag)\n", arg0);
         fprintf(stderr, "%s -test                                  (Run basic API input range tests)\n", arg0);
@@ -569,7 +582,6 @@ static void print_usage(const char *arg0, int print_all)
         fprintf(stderr, "%s -timeout                              (Set kDNSServiceFlagsTimeout flag)\n", arg0);
         fprintf(stderr, "%s -unicastResponse              (Set kDNSServiceFlagsUnicastResponse flag)\n", arg0);
         fprintf(stderr, "%s -autoTrigger                      (Set kDNSServiceFlagsAutoTrigger flag)\n", arg0);
-        fprintf(stderr, "%s -enableDNSSEC              (Enable DNSSEC validation for the '-Q' query)\n", arg0);
     }
 }
 
@@ -934,6 +946,7 @@ static void DNSSD_API reg_reply(DNSServiceRef sdref, const DNSServiceFlags flags
     }
 }
 
+__printflike(3, 4)
 static int snprintf_safe(char *str, size_t size, const char *format, ...)
 {
     int length = 0;
@@ -943,13 +956,16 @@ static int snprintf_safe(char *str, size_t size, const char *format, ...)
     va_end(ptr);
     if (result > 0 && size > 0)
     {
-        length = MIN((size_t)result, size-1);
+#ifndef MIN
+#define MIN(a,b) (((a) < (b)) ? (a) : (b))
+#endif
+        length = (int)MIN((size_t)result, size-1);
     }
     return length;
 }
 
 // Output the wire-format domainname pointed to by rd
-static int snprintd(char *p, int max, const unsigned char **rd)
+static size_t snprintd(char *p, size_t max, const unsigned char **rd)
 {
     const char *const buf = p;
     const char *const end = p + max;
@@ -992,8 +1008,8 @@ static void ParseDNSSECRecords(uint16_t rrtype, char *rdb, size_t rdb_size, unsi
         case kDNSServiceType_NSEC:
         {
             unsigned char *next = (unsigned char *)rd;
-            int len, bitmaplen;
-            int win, wlen, type;
+            size_t len, bitmaplen;
+            size_t win, wlen, type;
             unsigned char *bmap;
             char *l = NULL;
 
@@ -1006,11 +1022,11 @@ static void ParseDNSSECRecords(uint16_t rrtype, char *rdb, size_t rdb_size, unsi
 
             while (bitmaplen > 0)
             {
-                int i;
+                size_t i;
 
                 if (bitmaplen < 3)
                 {
-                    printf("Case NSEC: malformed nsec, bitmaplen %d short\n", bitmaplen);
+                    printf("Case NSEC: malformed nsec, bitmaplen %zu short\n", bitmaplen);
                     break;
                 }
 
@@ -1019,12 +1035,12 @@ static void ParseDNSSECRecords(uint16_t rrtype, char *rdb, size_t rdb_size, unsi
                 bitmaplen -= 2;
                 if (bitmaplen < wlen || wlen < 1 || wlen > 32)
                 {
-                    printf("Case NSEC: malformed nsec, bitmaplen %d wlen %d\n", bitmaplen, wlen);
+                    printf("Case NSEC: malformed nsec, bitmaplen %zu wlen %zu\n", bitmaplen, wlen);
                     break;
                 }
-                if (win < 0 || win >= 256)
+                if (win >= 256)
                 {
-                    printf("Case NSEC: malformed nsec, bad window win %d\n", win);
+                    printf("Case NSEC: malformed nsec, bad window win %zu\n", win);
                     break;
                 }
                 type = win * 256;
@@ -1048,7 +1064,7 @@ static void ParseDNSSECRecords(uint16_t rrtype, char *rdb, size_t rdb_size, unsi
             unsigned long expClock;
             const unsigned char *q = NULL;
             char *k = NULL;
-            int len;
+            size_t len;
 
             expClock = (unsigned long)swap32(rrsig->sigExpireTime);
             FormatTime(expClock, expTimeBuf, sizeof(expTimeBuf));
@@ -1085,16 +1101,8 @@ static void DNSSD_API qr_reply(DNSServiceRef sdref, const DNSServiceFlags flags,
     const unsigned char *end = (const unsigned char *) rdata + rdlen;
     char rdb[1000] = "0.0.0.0", *p = rdb;
     int unknowntype = 0;
-    char dnssec_status[15] = "Unknown";
     char rr_type[RR_TYPE_SIZE];
     char rr_class[6];
-    DNSServiceFlags check_flags = flags;//local flags for dnssec status checking
-    int8_t enable_dnssec = ((check_flags & kDNSServiceFlagsEnableDNSSEC) != 0);
-    static int8_t enabled_dnssec_before = -1;
-
-    if (enabled_dnssec_before == -1) {
-        enabled_dnssec_before = enable_dnssec;
-    }
 
     (void)sdref;    // Unused
     (void)ifIndex;  // Unused
@@ -1104,7 +1112,7 @@ static void DNSSD_API qr_reply(DNSServiceRef sdref, const DNSServiceFlags flags,
 
     if (num_printed++ == 0)
     {
-        printf("Timestamp     A/R    Flags if %-30s%-6s%-7s%s Rdata\n", "Name", "Type", "Class", enable_dnssec ? " DNSSECResult  " : "");
+        printf("Timestamp     %3s  %-11s  %3s  %-29s %-6s %-6s Rdata\n", "A/R", "Flags", "IF", "Name", "Type", "Class");
     }
     printtimestamp();
 
@@ -1169,20 +1177,10 @@ static void DNSSD_API qr_reply(DNSServiceRef sdref, const DNSServiceFlags flags,
         }
     }
 
-    if (check_flags & kDNSServiceFlagsSecure)
-        strncpy(dnssec_status, "Secure            ", sizeof(dnssec_status));
-    else if (check_flags & kDNSServiceFlagsInsecure)
-        strncpy(dnssec_status, "Insecure          ", sizeof(dnssec_status));
-    else if (check_flags & kDNSServiceFlagsIndeterminate)
-        strncpy(dnssec_status, "Indeterminate     ", sizeof(dnssec_status));
-    else if (check_flags & kDNSServiceFlagsBogus)
-        strncpy(dnssec_status, "Bogus             ", sizeof(dnssec_status));
-    else
-        strncpy(dnssec_status, "                  ", sizeof(dnssec_status));
+    const char dnssec_result = DNSSECResultToCharRepresentation(flags);
 
-    printf("%s%9X%3d %-30s%-7s%-6s %s%s",
-        op, flags, ifIndex, fullname, rr_type, rr_class, enabled_dnssec_before ? dnssec_status : "", rdb);
-
+    printf("%-3s  %-9X %c  %3d  %-29s %-6s %-6s %s",
+        op, flags, dnssec_result, ifIndex, fullname, rr_type, rr_class, rdb);
 
     if (unknowntype)
     {
@@ -1245,17 +1243,14 @@ static void DNSSD_API addrinfo_reply(DNSServiceRef sdref, const DNSServiceFlags 
 {
     char *op = (flags & kDNSServiceFlagsAdd) ? "Add" : "Rmv";
     char addr[256] = "";
-    char dnssec_status[15] = "Unknown";
-    DNSServiceFlags check_flags = flags;
-	(void) sdref;
-	(void) context;
-    unsigned char enable_dnssec = ((check_flags & kDNSServiceFlagsEnableDNSSEC) != 0);
+    (void) sdref;
+    (void) context;
 
     EXIT_IF_LIBDISPATCH_FATAL_ERROR(errorCode);
 
     if (num_printed++ == 0)
     {
-        printf("Timestamp     A/R    Flags if %-38s %-44s %s%s\n", "Hostname", "Address", "TTL", enable_dnssec ? "DNSSECResult" : "");
+        printf("Timestamp     %3s  %-11s  %3s  %-38s %-44s %s\n", "A/R", "Flags", "IF", "Hostname", "Address", "TTL");
     }
     printtimestamp();
 
@@ -1276,19 +1271,9 @@ static void DNSSD_API addrinfo_reply(DNSServiceRef sdref, const DNSServiceFlags 
             b[0x8], b[0x9], b[0xA], b[0xB], b[0xC], b[0xD], b[0xE], b[0xF], if_name);
     }
 
-    if (enable_dnssec)
-    {
-        if (check_flags & kDNSServiceFlagsSecure)
-            strncpy(dnssec_status, " Secure", sizeof(dnssec_status));
-        else if (check_flags & kDNSServiceFlagsInsecure)
-            strncpy(dnssec_status, " Insecure", sizeof(dnssec_status));
-        else if (check_flags & kDNSServiceFlagsIndeterminate)
-            strncpy(dnssec_status, " Indeterminate", sizeof(dnssec_status));
-        else if (check_flags & kDNSServiceFlagsBogus)
-            strncpy(dnssec_status, " Bogus", sizeof(dnssec_status));
-    }
+    const char dnssec_result = DNSSECResultToCharRepresentation(flags);
 
-    printf("%s%9X%3d %-38s %-44s %d%s", op, flags, interfaceIndex, hostname, addr, ttl, enable_dnssec ? dnssec_status : "");
+    printf("%-3s  %-9X %c  %3d  %-38s %-44s %d", op, flags, dnssec_result, interfaceIndex, hostname, addr, ttl);
 
     if (errorCode)
     {
@@ -1367,27 +1352,22 @@ static void HandleEvents(void)
 
         // 3. Set up the timeout.
         expectingMyTimer = 1;
-        if (exitTimeout > 0)
-        {
+        if (exitTimeout > 0) {
             gettimeofday(&tv, NULL);
             now = tv.tv_sec * 1000ULL * 1000ULL + tv.tv_usec;
-            if (timeout_when <= now)
-            {
+            if (timeout_when <= now) {
                 exit(0);
             }
-            if (timeout_when - now < timeOut * 1000ULL * 1000ULL)
-            {
+            if (timeout_when - now < timeOut * 1000ULL * 1000ULL) {
                 tv.tv_sec = (time_t)(timeout_when - now) / 1000 / 1000;
                 tv.tv_usec = (suseconds_t)(timeout_when % (1000 * 1000));
                 expectingMyTimer = 0;
             }
         }
-        if (expectingMyTimer)
-        {
+        if (expectingMyTimer) {
             tv.tv_sec  = timeOut;
             tv.tv_usec = 0;
         }
-
         result = select(nfds, &readfds, (fd_set*)NULL, (fd_set*)NULL, &tv);
         if (result > 0)
         {
@@ -1485,7 +1465,10 @@ static DNSServiceErrorType RegisterProxyAddressRecord(DNSServiceRef sdref, const
     struct sockaddr_storage hostaddr;
     memset(&hostaddr, 0, sizeof(hostaddr));
     getip(ip, &hostaddr);
-    flags |= kDNSServiceFlagsUnique;
+    if (!(flags & kDNSServiceFlagsShared))
+    {
+        flags |= kDNSServiceFlagsUnique;
+    }
     if (hostaddr.ss_family == AF_INET)
         return(DNSServiceRegisterRecord(sdref, &record, flags, opinterface, host,
                                         kDNSServiceType_A,    kDNSServiceClass_IN,  4, &((struct sockaddr_in *)&hostaddr)->sin_addr,  240, MyRegisterRecordCallback, (void*)host));
@@ -1503,7 +1486,7 @@ static DNSServiceErrorType RegisterProxyAddressRecord(DNSServiceRef sdref, const
 
 #define MAXTXTRecordSize 8900
 static DNSServiceErrorType RegisterService(DNSServiceRef *sdref,
-                                           const char *nam, const char *typ, const char *dom, const char *host, const char *port, int argc, char **argv, DNSServiceFlags flags)
+                                           const char *nam, const char *typ, const char *dom, const char *host, const char *port, int argc, char **argv, DNSServiceFlags flags, const char **callName)
 {
     uint16_t PortAsNumber = atoi(port);
     Opaque16 registerPort = { { PortAsNumber >> 8, PortAsNumber & 0xFF } };
@@ -1519,6 +1502,7 @@ static DNSServiceErrorType RegisterService(DNSServiceRef *sdref,
     if (host && *host) printf(" host %s", host);
     printf(" port %s", port);
 
+    *callName = "Constructing TXT record";
     if (argc)
     {
         for (i = 0; i < argc; i++)
@@ -1545,6 +1529,7 @@ static DNSServiceErrorType RegisterService(DNSServiceRef *sdref,
     //flags |= kDNSServiceFlagsAllowRemoteQuery;
     //flags |= kDNSServiceFlagsNoAutoRename;
 
+    *callName = "DNSServiceRegister";
     return(DNSServiceRegister(sdref, flags, opinterface, nam, typ, dom, host, registerPort.NotAnInteger, (uint16_t) (ptr-txt), txt, reg_reply, NULL));
 }
 
@@ -1561,7 +1546,7 @@ static char *gettype(char *buffer, char *typ)
 
 #define STRING_64_BYTES "_123456789012345678901234567890123456789012345678901234567890123"
 
-static int API_string_limit_test()
+static int API_string_limit_test(void)
 {
     const char * regtype;
     DNSServiceRef sdRef = NULL;
@@ -1610,7 +1595,7 @@ static int API_string_limit_test()
     return 0;
 }
 
-static int API_NULL_input_test()
+static int API_NULL_input_test(void)
 {
     printf("Running basic API input range tests with various pointer parameters set to NULL:\n");
 
@@ -1638,148 +1623,140 @@ static int API_NULL_input_test()
         uint32_t   result;
         uint32_t   size;
 
-	    if (    (DNSServiceGetProperty(                                0, &result, &size) == 0)
-	         || (DNSServiceGetProperty(kDNSServiceProperty_DaemonVersion,       0, &size) == 0)
-	         || (DNSServiceGetProperty(kDNSServiceProperty_DaemonVersion, &result, 0) == 0)
+        if (    (DNSServiceGetProperty(                                0, &result, &size) == 0)
+             || (DNSServiceGetProperty(kDNSServiceProperty_DaemonVersion,       0, &size) == 0)
+             || (DNSServiceGetProperty(kDNSServiceProperty_DaemonVersion, &result, 0) == 0)
            )
-	    {
-	        printf("DNSServiceGetProperty(): expected error return\n");
-	        return 1;
-	    }
+        {
+            printf("DNSServiceGetProperty(): expected error return\n");
+            return 1;
+        }
     }
 
     // DNSServiceResolve()
     {
-	    DNSServiceRef       sdRef;
-	    DNSServiceFlags     flags = 0;
-	    uint32_t            interfaceIndex = 0;
-	    const char          *name = "name";
-	    const char          *regtype = "_test._tcp";
-	    const char          *domain = "local";
-	    DNSServiceResolveReply callBack = 0;
-	    void                *context = 0;   // can be a NULL pointer
+        DNSServiceRef       sdRef;
+        DNSServiceFlags     flags = 0;
+        uint32_t            interfaceIndex = 0;
+        const char          *name = "name";
+        const char          *regtype = "_test._tcp";
+        const char          *domain = "local";
+        DNSServiceResolveReply callBack = 0;
+        void                *context = 0;   // can be a NULL pointer
 
-	    if (    (DNSServiceResolve(    0,  flags, interfaceIndex, name, regtype, domain, callBack, context) == 0)
+        if (    (DNSServiceResolve(    0,  flags, interfaceIndex, name, regtype, domain, callBack, context) == 0)
             ||  (DNSServiceResolve(&sdRef, flags, interfaceIndex,    0, regtype, domain, callBack, context) == 0)
             ||  (DNSServiceResolve(&sdRef, flags, interfaceIndex, name,       0, domain, callBack, context) == 0)
             ||  (DNSServiceResolve(&sdRef, flags, interfaceIndex, name, regtype,      0, callBack, context) == 0)
             ||  (DNSServiceResolve(&sdRef, flags, interfaceIndex, name, regtype, domain, callBack, context) == 0)
            )
-	    {
-	        printf("DNSServiceResolve(): expected error return\n");
-	        return 1;
-	    }
+        {
+            printf("DNSServiceResolve(): expected error return\n");
+            return 1;
+        }
     }
 
     // DNSServiceQueryRecord()
     {
-	    DNSServiceRef       sdRef;
-	    DNSServiceFlags     flags = 0;
-	    uint32_t            interfaceIndex = 0;
-	    const char          *fullname = "fullname";
-	    uint16_t            rrtype = 0;
-	    uint16_t            rrclass = 0;
-	    DNSServiceQueryRecordReply callBack = 0;
-	    void                *context = 0;  /* may be NULL */
+        DNSServiceRef       sdRef;
+        DNSServiceFlags     flags = 0;
+        uint32_t            interfaceIndex = 0;
+        const char          *fullname = "fullname";
+        uint16_t            rrtype = 0;
+        uint16_t            rrclass = 0;
+        DNSServiceQueryRecordReply callBack = 0;
+        void                *context = 0;  /* may be NULL */
 
-	    if (    (DNSServiceQueryRecord(     0, flags, interfaceIndex, fullname, rrtype, rrclass, callBack, context) == 0)
-	        ||  (DNSServiceQueryRecord(&sdRef, flags, interfaceIndex, 0,        rrtype, rrclass, callBack, context) == 0)
-	        ||  (DNSServiceQueryRecord(&sdRef, flags, interfaceIndex, fullname, rrtype, rrclass,        0, context) == 0)
+        if (    (DNSServiceQueryRecord(     0, flags, interfaceIndex, fullname, rrtype, rrclass, callBack, context) == 0)
+            ||  (DNSServiceQueryRecord(&sdRef, flags, interfaceIndex, 0,        rrtype, rrclass, callBack, context) == 0)
+            ||  (DNSServiceQueryRecord(&sdRef, flags, interfaceIndex, fullname, rrtype, rrclass,        0, context) == 0)
            )
-	    {
-	        printf("DNSServiceQueryRecord(): expected error return\n");
-	        return 1;
-	    }
+        {
+            printf("DNSServiceQueryRecord(): expected error return\n");
+            return 1;
+        }
     }
 
     // DNSServiceGetAddrInfo()
     {
-	    DNSServiceRef       sdRef;
-	    DNSServiceFlags     flags = 0;
-	    uint32_t            interfaceIndex = 0;
-	    DNSServiceProtocol  protocol = kDNSServiceProtocol_IPv4|kDNSServiceProtocol_IPv6;
-	    const char          *hostname = "host.local";
-	    DNSServiceGetAddrInfoReply callBack = 0;
-	    void                *context = 0;   // may be NULL
+        DNSServiceRef       sdRef;
+        DNSServiceFlags     flags = 0;
+        uint32_t            interfaceIndex = 0;
+        DNSServiceProtocol  protocol = kDNSServiceProtocol_IPv4|kDNSServiceProtocol_IPv6;
+        const char          *hostname = "host.local";
+        DNSServiceGetAddrInfoReply callBack = 0;
+        void                *context = 0;   // may be NULL
 
-	    if (    (DNSServiceGetAddrInfo(     0, flags, interfaceIndex, protocol, hostname, callBack, context) == 0)
+        if (    (DNSServiceGetAddrInfo(     0, flags, interfaceIndex, protocol, hostname, callBack, context) == 0)
             ||  (DNSServiceGetAddrInfo(&sdRef, flags, interfaceIndex, protocol,        0, callBack, context) == 0)
             ||  (DNSServiceGetAddrInfo(&sdRef, flags, interfaceIndex, protocol, hostname,        0, context) == 0)
            )
-	    {
-	        printf("DNSServiceGetAddrInfo(): expected error return\n");
-	        return 1;
-	    }
+        {
+            printf("DNSServiceGetAddrInfo(): expected error return\n");
+            return 1;
+        }
     }
 
     // DNSServiceBrowse()
     {
-	    DNSServiceRef       sdRef;
-	    DNSServiceFlags     flags = 0;
-	    uint32_t            interfaceIndex = 0;
-	    const char          *regtype = "_test._tcp";
-	    const char          *domain = 0;    /* may be NULL */
-	    DNSServiceBrowseReply callBack = 0;
-	    void                *context = 0;   /* may be NULL */
+        DNSServiceRef       sdRef;
+        DNSServiceFlags     flags = 0;
+        uint32_t            interfaceIndex = 0;
+        const char          *regtype = "_test._tcp";
+        const char          *domain = 0;    /* may be NULL */
+        DNSServiceBrowseReply callBack = 0;
+        void                *context = 0;   /* may be NULL */
 
-	    if (    (DNSServiceBrowse(     0, flags, interfaceIndex, regtype, domain, callBack, context) == 0)
+        if (    (DNSServiceBrowse(     0, flags, interfaceIndex, regtype, domain, callBack, context) == 0)
             ||  (DNSServiceBrowse(&sdRef, flags, interfaceIndex,       0, domain, callBack, context) == 0)
             ||  (DNSServiceBrowse(&sdRef, flags, interfaceIndex, regtype, domain,        0, context) == 0)
            )
-	    {
-	        printf("DNSServiceBrowse(): expected error return\n");
-	        return 1;
-	    }
+        {
+            printf("DNSServiceBrowse(): expected error return\n");
+            return 1;
+        }
     }
 
-#if APPLE_OSX_mDNSResponder
-    // DNSServiceSetDefaultDomainForUser()
-    if (DNSServiceSetDefaultDomainForUser(0, 0) == 0)
-    {
-        printf("DNSServiceSetDefaultDomainForUser(): expected error return\n");
-        return 1;
-    }
-#endif
 
     // DNSServiceRegister()
     {
-	    DNSServiceRef       sdRef;
-	    DNSServiceFlags     flags = 0;
-	    uint32_t            interfaceIndex = 0;
-	    const char          *name = 0;         /* may be NULL */
-	    const char          *regtype = "_test._tcp";
-	    const char          *domain = 0;       /* may be NULL */
-	    const char          *host = 0;         /* may be NULL */
-	    uint16_t            port = 0x2211;     /* In network byte order */
-	    uint16_t            txtLen = 1;
-	    const void          *txtRecord = "\0";    /* may be NULL */
-	    DNSServiceRegisterReply callBack = 0;  /* may be NULL */
-	    void                *context = 0;      /* may be NULL */
+        DNSServiceRef       sdRef;
+        DNSServiceFlags     flags = 0;
+        uint32_t            interfaceIndex = 0;
+        const char          *name = 0;         /* may be NULL */
+        const char          *regtype = "_test._tcp";
+        const char          *domain = 0;       /* may be NULL */
+        const char          *host = 0;         /* may be NULL */
+        uint16_t            port = 0x2211;     /* In network byte order */
+        uint16_t            txtLen = 1;
+        const void          *txtRecord = "\0";    /* may be NULL */
+        DNSServiceRegisterReply callBack = 0;  /* may be NULL */
+        void                *context = 0;      /* may be NULL */
 
-	    if (    (DNSServiceRegister(     0, flags, interfaceIndex, name, regtype, domain, host, port, txtLen, txtRecord, callBack, context) == 0)
+        if (    (DNSServiceRegister(     0, flags, interfaceIndex, name, regtype, domain, host, port, txtLen, txtRecord, callBack, context) == 0)
             ||  (DNSServiceRegister(&sdRef, flags, interfaceIndex, name,       0, domain, host, port, txtLen, txtRecord, callBack, context) == 0)
            )
-	    {
-	        printf("DNSServiceRegister(): expected error return\n");
-	        return 1;
-	    }
+        {
+            printf("DNSServiceRegister(): expected error return\n");
+            return 1;
+        }
     }
 
     // DNSServiceEnumerateDomains()
     {
-	    DNSServiceRef       sdRef;
-	    DNSServiceFlags     flags = 0;
-	    uint32_t            interfaceIndex = 0;
-	    DNSServiceDomainEnumReply callBack = 0;
-	    void                *context = 0;  /* may be NULL */
+        DNSServiceRef       sdRef;
+        DNSServiceFlags     flags = 0;
+        uint32_t            interfaceIndex = 0;
+        DNSServiceDomainEnumReply callBack = 0;
+        void                *context = 0;  /* may be NULL */
 
-	    if (    (DNSServiceEnumerateDomains(     0, flags, interfaceIndex, callBack, context) == 0)
+        if (    (DNSServiceEnumerateDomains(     0, flags, interfaceIndex, callBack, context) == 0)
             ||  (DNSServiceEnumerateDomains(&sdRef, flags, interfaceIndex,        0, context) == 0)
            )
-	    {
-	        printf("DNSServiceEnumerateDomains(): expected error return\n");
-	        return 1;
-	    }
+        {
+            printf("DNSServiceEnumerateDomains(): expected error return\n");
+            return 1;
+        }
     }
 
     // DNSServiceCreateConnection()
@@ -1789,139 +1766,131 @@ static int API_NULL_input_test()
         return 1;
     }
 
-#if APPLE_OSX_mDNSResponder
-    // DNSServiceCreateDelegateConnection()
-    if (DNSServiceCreateDelegateConnection(0, 0, 0) == 0)
-    {
-        printf("DNSServiceCreateDelegateConnection(): expected error return\n");
-        return 1;
-    }
-#endif
 
     // DNSServiceRegisterRecord()
     {
-	    DNSServiceRef       sdRef;
-	    DNSRecordRef        RecordRef;
-	    DNSServiceFlags     flags = 0;
-	    uint32_t            interfaceIndex = 0;
-	    const char          *fullname = "test1._test._tcp.local";
-	    uint16_t            rrtype = kDNSServiceType_TXT;
-	    uint16_t            rrclass = kDNSServiceClass_IN;
-	    uint16_t            rdlen = 1;
-	    const void          *rdata = "\0";
-	    uint32_t            ttl = 0;
-	    DNSServiceRegisterRecordReply callBack = 0;
-	    void                *context = 0;    /* may be NULL */
+        DNSServiceRef       sdRef;
+        DNSRecordRef        RecordRef;
+        DNSServiceFlags     flags = 0;
+        uint32_t            interfaceIndex = 0;
+        const char          *fullname = "test1._test._tcp.local";
+        uint16_t            rrtype = kDNSServiceType_TXT;
+        uint16_t            rrclass = kDNSServiceClass_IN;
+        uint16_t            rdlen = 1;
+        const void          *rdata = "\0";
+        uint32_t            ttl = 0;
+        DNSServiceRegisterRecordReply callBack = 0;
+        void                *context = 0;    /* may be NULL */
 
         // Need an initialize sdRef
         if (DNSServiceCreateConnection(&sdRef))
         {
-	        printf("DNSServiceCreateConnection(): failed\n");
-	        return 1;
+            printf("DNSServiceCreateConnection(): failed\n");
+            return 1;
         }
 
-	    if (    (DNSServiceRegisterRecord(     0, &RecordRef, flags, interfaceIndex, fullname, rrtype, rrclass, rdlen, rdata, ttl, callBack, context) == 0)
-	        ||  (DNSServiceRegisterRecord(sdRef, &RecordRef, flags, interfaceIndex,         0, rrtype, rrclass, rdlen, rdata, ttl, callBack, context) == 0)
-	        ||  (DNSServiceRegisterRecord(sdRef, &RecordRef, flags, interfaceIndex,  fullname, rrtype, rrclass, rdlen,     0, ttl, callBack, context) == 0)
-	        ||  (DNSServiceRegisterRecord(sdRef, &RecordRef, flags, interfaceIndex,  fullname, rrtype, rrclass, rdlen, rdata, ttl,        0, context) == 0)
+        if (    (DNSServiceRegisterRecord(     0, &RecordRef, flags, interfaceIndex, fullname, rrtype, rrclass, rdlen, rdata, ttl, callBack, context) == 0)
+            ||  (DNSServiceRegisterRecord(sdRef, &RecordRef, flags, interfaceIndex,         0, rrtype, rrclass, rdlen, rdata, ttl, callBack, context) == 0)
+            ||  (DNSServiceRegisterRecord(sdRef, &RecordRef, flags, interfaceIndex,  fullname, rrtype, rrclass, rdlen,     0, ttl, callBack, context) == 0)
+            ||  (DNSServiceRegisterRecord(sdRef, &RecordRef, flags, interfaceIndex,  fullname, rrtype, rrclass, rdlen, rdata, ttl,        0, context) == 0)
            )
-	    {
-	        printf("DNSServiceRegisterRecord(): expected error return\n");
-	        return 1;
-	    }
+        {
+            printf("DNSServiceRegisterRecord(): expected error return\n");
+            return 1;
+        }
     }
 
     // DNSServiceAddRecord(), DNSServiceUpdateRecord(), and DNSServiceRemoveRecord() verify that they
     // get a valid DNSServiceRef returned from DNSServiceRegister()
     {
         DNSServiceErrorType err;
-	    Opaque16            registerPort = { { 0x12, 0x34 } };
-	    static const char   TXT[] = "\xC" "First String";
+        Opaque16            registerPort = { { 0x12, 0x34 } };
+        static const char   TXT[] = "\xC" "First String";
         DNSServiceRef       sdRef;
 
-	    DNSRecordRef        RecordRef;
-	    DNSServiceFlags     flags = 0;
-	    uint16_t            rrtype = kDNSServiceType_TXT;
-	    uint16_t            rdlen = 1;
-	    const void          *rdata = "\0";
-	    uint32_t            ttl = 100;
+        DNSRecordRef        RecordRef;
+        DNSServiceFlags     flags = 0;
+        uint16_t            rrtype = kDNSServiceType_TXT;
+        uint16_t            rdlen = 1;
+        const void          *rdata = "\0";
+        uint32_t            ttl = 100;
 
-	    err = DNSServiceRegister(&sdRef, 0, 0, "Test", "_test._tcp.", "", NULL, registerPort.NotAnInteger, sizeof(TXT)-1, TXT, reg_reply, NULL);
+        err = DNSServiceRegister(&sdRef, 0, 0, "Test", "_test._tcp.", "", NULL, registerPort.NotAnInteger, sizeof(TXT)-1, TXT, reg_reply, NULL);
         if (err)
         {
             printf("DNSServiceRegister() failed with: %d\n", err);
             return 1;
         }
 
-	    // DNSServiceAddRecord()
-	    if (    (DNSServiceAddRecord(    0, &RecordRef, flags, rrtype, rdlen, rdata, ttl) == 0)
-	        ||  (DNSServiceAddRecord(sdRef,          0, flags, rrtype, rdlen, rdata, ttl) == 0)
-	        ||  (DNSServiceAddRecord(sdRef, &RecordRef, flags, rrtype, rdlen,     0, ttl) == 0)
+        // DNSServiceAddRecord()
+        if (    (DNSServiceAddRecord(    0, &RecordRef, flags, rrtype, rdlen, rdata, ttl) == 0)
+            ||  (DNSServiceAddRecord(sdRef,          0, flags, rrtype, rdlen, rdata, ttl) == 0)
+            ||  (DNSServiceAddRecord(sdRef, &RecordRef, flags, rrtype, rdlen,     0, ttl) == 0)
            )
 
-	    {
-	        printf("DNSServiceAddRecord(): expected error return\n");
-	        return 1;
-	    }
+        {
+            printf("DNSServiceAddRecord(): expected error return\n");
+            return 1;
+        }
 
         // (rdlen == 0 && rdata == 0) should indicate a TXT with rdata containing only a 0 length byte.
         if (DNSServiceAddRecord(sdRef, &RecordRef, flags, rrtype, 0, 0, ttl) == kDNSServiceErr_BadParam)
         {
-	        printf("DNSServiceAddRecord(): with (rdlen == 0 && rdata == 0) returned kDNSServiceErr_BadParam\n");
-	        return 1;
+            printf("DNSServiceAddRecord(): with (rdlen == 0 && rdata == 0) returned kDNSServiceErr_BadParam\n");
+            return 1;
         }
 
-	    // DNSServiceUpdateRecord()
+        // DNSServiceUpdateRecord()
         // Note, RecordRef can be NULL per explanation with declaration in dns_sd.h
-	    if (    (DNSServiceUpdateRecord(    0, RecordRef, flags, rdlen, rdata, ttl) == 0)
-	        ||  (DNSServiceUpdateRecord(sdRef, RecordRef, flags, rdlen,     0, ttl) == 0)
+        if (    (DNSServiceUpdateRecord(    0, RecordRef, flags, rdlen, rdata, ttl) == 0)
+            ||  (DNSServiceUpdateRecord(sdRef, RecordRef, flags, rdlen,     0, ttl) == 0)
            )
-	    {
-	        printf("DNSServiceUpdateRecord(): expected error return\n");
-	        return 1;
-	    }
+        {
+            printf("DNSServiceUpdateRecord(): expected error return\n");
+            return 1;
+        }
 
         // (rdlen == 0 && rdata == 0) should indicate a TXT with rdata containing only a 0 length byte.
         if (DNSServiceUpdateRecord(sdRef, RecordRef, flags, 0, 0, ttl) == kDNSServiceErr_BadParam)
         {
-	        printf("DNSServiceUpdateRecord(): with (rdlen == 0 && rdata == 0) returned kDNSServiceErr_BadParam\n");
-	        return 1;
+            printf("DNSServiceUpdateRecord(): with (rdlen == 0 && rdata == 0) returned kDNSServiceErr_BadParam\n");
+            return 1;
         }
 
-	    // DNSServiceRemoveRecord()
-	    if (    (DNSServiceRemoveRecord(    0, RecordRef, flags) == 0)
-	        ||  (DNSServiceRemoveRecord(sdRef,         0, flags) == 0)
+        // DNSServiceRemoveRecord()
+        if (    (DNSServiceRemoveRecord(    0, RecordRef, flags) == 0)
+            ||  (DNSServiceRemoveRecord(sdRef,         0, flags) == 0)
            )
-	    {
-	        printf("DNSServiceRemoveRecord(): expected error return\n");
-	        return 1;
-	    }
+        {
+            printf("DNSServiceRemoveRecord(): expected error return\n");
+            return 1;
+        }
 
         DNSServiceRefDeallocate(sdRef);
     }
 
     // DNSServiceReconfirmRecord()
     {
-	    DNSServiceFlags     flags = 0;
-	    uint32_t            interfaceIndex = 0;
-	    const char          *fullname = "aaa._test._tcp.local";
-	    uint16_t            rrtype = kDNSServiceType_TXT;
-	    uint16_t            rrclass = kDNSServiceClass_IN;
-	    uint16_t            rdlen = 1;
-	    const void          *rdata = "\0";
+        DNSServiceFlags     flags = 0;
+        uint32_t            interfaceIndex = 0;
+        const char          *fullname = "aaa._test._tcp.local";
+        uint16_t            rrtype = kDNSServiceType_TXT;
+        uint16_t            rrclass = kDNSServiceClass_IN;
+        uint16_t            rdlen = 1;
+        const void          *rdata = "\0";
 
-	    if (    (DNSServiceReconfirmRecord(flags, interfaceIndex,        0, rrtype, rrclass, rdlen, rdata) == 0)
+        if (    (DNSServiceReconfirmRecord(flags, interfaceIndex,        0, rrtype, rrclass, rdlen, rdata) == 0)
             ||  (DNSServiceReconfirmRecord(flags, interfaceIndex, fullname, rrtype, rrclass, rdlen,     0) == 0)
            )
-	    {
-	        printf("DNSServiceReconfirmRecord(): expected error return\n");
-	        return 1;
-	    }
+        {
+            printf("DNSServiceReconfirmRecord(): expected error return\n");
+            return 1;
+        }
         // (rdlen == 0 && rdata == 0) should indicate a TXT with rdata containing only a 0 length byte.
         if (DNSServiceReconfirmRecord(flags, interfaceIndex, fullname, rrtype, rrclass, 0, 0) == kDNSServiceErr_BadParam)
         {
-	        printf("DNSServiceReconfirmRecord(): with (rdlen == 0 && rdata == 0) returned kDNSServiceErr_BadParam\n");
-	        return 1;
+            printf("DNSServiceReconfirmRecord(): with (rdlen == 0 && rdata == 0) returned kDNSServiceErr_BadParam\n");
+            return 1;
         }
     }
 
@@ -1930,7 +1899,7 @@ static int API_NULL_input_test()
     return 0;
 }
 
-static int API_input_range_test()
+static int API_input_range_test(void)
 {
 
     if (API_string_limit_test())
@@ -1942,9 +1911,6 @@ static int API_input_range_test()
     return 0;
 }
 
-#ifdef APPLE_OSX_mDNSResponder
-static void handle_state_dump_request(uint8_t if_compress_state_dump, uint8_t if_dump_to_stdout);
-#endif // APPLE_OSX_mDNSResponder
 int main(int argc, char **argv)
 {
     DNSServiceErrorType err;
@@ -1952,6 +1918,7 @@ int main(int argc, char **argv)
     int opi;
     DNSServiceFlags flags = 0;
     unsigned char enable_dnssec = 0;
+    const char *callName = "DNS Service call";
 
     // Extract the program name from argv[0], which by convention contains the path to this executable.
     // Note that this is just a voluntary convention, not enforced by the kernel --
@@ -1981,34 +1948,34 @@ int main(int argc, char **argv)
         // record current argc to see if we process an argument in this pass
         entryCount = argc;
 
-	    if (argc > 1 && !strcmp(argv[1], "-test"))
-	    {
-	        argc--;
-	        argv++;
-	        return API_input_range_test();
-	    }
+        if (argc > 1 && !strcmp(argv[1], "-test"))
+        {
+            argc--;
+            argv++;
+            return API_input_range_test();
+        }
 
-	    if (argc > 1 && !strcmp(argv[1], "-lo"))
-	    {
-	        argc--;
-	        argv++;
-	        opinterface = kDNSServiceInterfaceIndexLocalOnly;
-	        printf("Using LocalOnly\n");
-	    }
+        if (argc > 1 && !strcmp(argv[1], "-lo"))
+        {
+            argc--;
+            argv++;
+            opinterface = kDNSServiceInterfaceIndexLocalOnly;
+            printf("Using LocalOnly\n");
+        }
 
-	    if (argc > 1 && (!strcasecmp(argv[1], "-p2p")))
-	    {
-	        argc--;
-	        argv++;
-	        opinterface = kDNSServiceInterfaceIndexP2P;
-	    }
+        if (argc > 1 && (!strcasecmp(argv[1], "-p2p")))
+        {
+            argc--;
+            argv++;
+            opinterface = kDNSServiceInterfaceIndexP2P;
+        }
 
-	    if (argc > 1 && (!strcasecmp(argv[1], "-ble")))
-	    {
-	        argc--;
-	        argv++;
-	        opinterface = kDNSServiceInterfaceIndexBLE;
-	    }
+        if (argc > 1 && (!strcasecmp(argv[1], "-ble")))
+        {
+            argc--;
+            argv++;
+            opinterface = kDNSServiceInterfaceIndexBLE;
+        }
 
         if (argc > 1 && !strcasecmp(argv[1], "-allowexpired"))
         {
@@ -2018,29 +1985,29 @@ int main(int argc, char **argv)
             printf("Setting kDNSServiceFlagsAllowExpiredAnswers\n");
         }
 
-	    if (argc > 1 && !strcasecmp(argv[1], "-includep2p"))
-	    {
-	        argc--;
-	        argv++;
-	        flags |= kDNSServiceFlagsIncludeP2P;
-	        printf("Setting kDNSServiceFlagsIncludeP2P\n");
-	    }
+        if (argc > 1 && !strcasecmp(argv[1], "-includep2p"))
+        {
+            argc--;
+            argv++;
+            flags |= kDNSServiceFlagsIncludeP2P;
+            printf("Setting kDNSServiceFlagsIncludeP2P\n");
+        }
 
-	    if (argc > 1 && !strcasecmp(argv[1], "-fmc"))
-	    {
-	        argc--;
-	        argv++;
-	        flags |= kDNSServiceFlagsForceMulticast;
-	        printf("Setting kDNSServiceFlagsForceMulticast flag for this request\n");
-	    }
+        if (argc > 1 && !strcasecmp(argv[1], "-fmc"))
+        {
+            argc--;
+            argv++;
+            flags |= kDNSServiceFlagsForceMulticast;
+            printf("Setting kDNSServiceFlagsForceMulticast flag for this request\n");
+        }
 
-	    if (argc > 1 && !strcasecmp(argv[1], "-includeAWDL"))
-	    {
-	        argc--;
-	        argv++;
-	        flags |= kDNSServiceFlagsIncludeAWDL;
-	        printf("Setting kDNSServiceFlagsIncludeAWDL\n");
-	    }
+        if (argc > 1 && !strcasecmp(argv[1], "-includeAWDL"))
+        {
+            argc--;
+            argv++;
+            flags |= kDNSServiceFlagsIncludeAWDL;
+            printf("Setting kDNSServiceFlagsIncludeAWDL\n");
+        }
 
         if (argc > 1 && !strcasecmp(argv[1], "-intermediates"))
         {
@@ -2051,85 +2018,93 @@ int main(int argc, char **argv)
         }
 
         if (argc > 1 && !strcasecmp(argv[1], "-tc"))
-	    {
-	        argc--;
-	        argv++;
-	        flags |= kDNSServiceFlagsBackgroundTrafficClass;
-	        printf("Setting kDNSServiceFlagsBackgroundTrafficClass\n");
-	    }
+        {
+            argc--;
+            argv++;
+            flags |= kDNSServiceFlagsBackgroundTrafficClass;
+            printf("Setting kDNSServiceFlagsBackgroundTrafficClass\n");
+        }
 
-	    if (argc > 1 && !strcasecmp(argv[1], "-t1"))
-	    {
-	        argc--;
-	        argv++;
-	        flags |= kDNSServiceFlagsThresholdOne;
-	        printf("Setting kDNSServiceFlagsThresholdOne\n");
-	    }
+        if (argc > 1 && !strcasecmp(argv[1], "-t1"))
+        {
+            argc--;
+            argv++;
+            flags |= kDNSServiceFlagsThresholdOne;
+            printf("Setting kDNSServiceFlagsThresholdOne\n");
+        }
 
-	    if (argc > 1 && !strcasecmp(argv[1], "-tFinder"))
-	    {
-	        argc--;
-	        argv++;
-	        flags |= kDNSServiceFlagsThresholdFinder;
-	        printf("Setting kDNSServiceFlagsThresholdFinder\n");
-	    }
+        if (argc > 1 && !strcasecmp(argv[1], "-tFinder"))
+        {
+            argc--;
+            argv++;
+            flags |= kDNSServiceFlagsThresholdFinder;
+            printf("Setting kDNSServiceFlagsThresholdFinder\n");
+        }
 
-	    if (argc > 1 && !strcasecmp(argv[1], "-wo"))
-	    {
-	        argc--;
-	        argv++;
-	        flags |= kDNSServiceFlagsWakeOnlyService;
-	        printf("Setting kDNSServiceFlagsWakeOnlyService\n");
-	    }
+        if (argc > 1 && !strcasecmp(argv[1], "-wo"))
+        {
+            argc--;
+            argv++;
+            flags |= kDNSServiceFlagsWakeOnlyService;
+            printf("Setting kDNSServiceFlagsWakeOnlyService\n");
+        }
 
-	    if (argc > 1 && !strcasecmp(argv[1], "-ku"))
-	    {
-	        argc--;
-	        argv++;
-	        flags |= kDNSServiceFlagsKnownUnique;
-	        printf("Setting kDNSServiceFlagsKnownUnique\n");
-	    }
+        if (argc > 1 && !strcasecmp(argv[1], "-ku"))
+        {
+            argc--;
+            argv++;
+            flags |= kDNSServiceFlagsKnownUnique;
+            printf("Setting kDNSServiceFlagsKnownUnique\n");
+        }
 
-	    if (argc > 1 && !strcasecmp(argv[1], "-unicastResponse"))
-	    {
-	        argc--;
-	        argv++;
-	        flags |= kDNSServiceFlagsUnicastResponse;
-	        printf("Setting kDNSServiceFlagsUnicastResponse\n");
-	    }
+        if (argc > 1 && !strcasecmp(argv[1], "-sh"))
+        {
+            argc--;
+            argv++;
+            flags |= kDNSServiceFlagsShared;
+            printf("Setting kDNSServiceFlagsShared\n");
+        }
 
-	    if (argc > 1 && !strcasecmp(argv[1], "-timeout"))
-	    {
-	        argc--;
-	        argv++;
-	        flags |= kDNSServiceFlagsTimeout;
-	        printf("Setting kDNSServiceFlagsTimeout\n");
-	    }
+        if (argc > 1 && !strcasecmp(argv[1], "-unicastResponse"))
+        {
+            argc--;
+            argv++;
+            flags |= kDNSServiceFlagsUnicastResponse;
+            printf("Setting kDNSServiceFlagsUnicastResponse\n");
+        }
 
-	    if (argc > 1 && !strcasecmp(argv[1], "-autoTrigger"))
-	    {
-	        argc--;
-	        argv++;
-	        flags |= kDNSServiceFlagsAutoTrigger;
-	        printf("Setting kDNSServiceFlagsAutoTrigger\n");
-	    }
+        if (argc > 1 && !strcasecmp(argv[1], "-timeout"))
+        {
+            argc--;
+            argv++;
+            flags |= kDNSServiceFlagsTimeout;
+            printf("Setting kDNSServiceFlagsTimeout\n");
+        }
 
-	    if (argc > 1 && !strcasecmp(argv[1], "-enableDNSSEC"))
-	    {
-	        argc--;
-	        argv++;
+        if (argc > 1 && !strcasecmp(argv[1], "-autoTrigger"))
+        {
+            argc--;
+            argv++;
+            flags |= kDNSServiceFlagsAutoTrigger;
+            printf("Setting kDNSServiceFlagsAutoTrigger\n");
+        }
+
+        if (argc > 1 && !strcasecmp(argv[1], "-D"))
+        {
+            argc--;
+            argv++;
             enable_dnssec = 1;
-	        printf("Enable DNSSEC validation for the '-Q' query\n");
-	    }
+            printf("Setting kDNSServiceFlagsEnableDNSSEC\n");
+        }
 
-	    if (argc > 2 && !strcmp(argv[1], "-i"))
-	    {
-	        opinterface = if_nametoindex(argv[2]);
-	        if (!opinterface) opinterface = atoi(argv[2]);
-	        if (!opinterface) { fprintf(stderr, "Unknown interface %s\n", argv[2]); goto Fail; }
-	        argc -= 2;
-	        argv += 2;
-	    }
+        if (argc > 2 && !strcmp(argv[1], "-i"))
+        {
+            opinterface = if_nametoindex(argv[2]);
+            if (!opinterface) opinterface = atoi(argv[2]);
+            if (!opinterface) { fprintf(stderr, "Unknown interface %s\n", argv[2]); goto Fail; }
+            argc -= 2;
+            argv += 2;
+        }
 
         if (argc > 2 && !strcmp(argv[1], "-t"))
         {
@@ -2162,10 +2137,12 @@ int main(int argc, char **argv)
     switch (operation)
     {
     case 'E':   printf("Looking for recommended registration domains:\n");
+        callName = "DNSServiceEnumerateDomains";
         err = DNSServiceEnumerateDomains(&client, kDNSServiceFlagsRegistrationDomains, opinterface, enum_reply, NULL);
         break;
 
     case 'F':   printf("Looking for recommended browsing domains:\n");
+        callName = "DNSServiceEnumerateDomains";
         err = DNSServiceEnumerateDomains(&client, kDNSServiceFlagsBrowseDomains, opinterface, enum_reply, NULL);
         //enum_reply(client, kDNSServiceFlagsAdd, 0, 0, "nicta.com.au.", NULL);
         //enum_reply(client, kDNSServiceFlagsAdd, 0, 0, "bonjour.nicta.com.au.", NULL);
@@ -2178,6 +2155,7 @@ int main(int argc, char **argv)
         typ = gettype(buffer, typ);
         if (dom[0] == '.' && dom[1] == 0) dom[0] = 0;               // We allow '.' on the command line as a synonym for empty string
         printf("Browsing for %s%s%s\n", typ, dom[0] ? "." : "", dom);
+        callName = "DNSServiceBrowse";
         err = DNSServiceBrowse(&client, flags, opinterface, typ, dom, browse_reply, NULL);
         break;
 
@@ -2189,6 +2167,7 @@ int main(int argc, char **argv)
         err = DNSServiceCreateConnection(&client);
         if (err) { fprintf(stderr, "DNSServiceCreateConnection returned %d\n", err); return(err); }
         sc1 = client;
+        callName = "DNSServiceBrowse";
         err = DNSServiceBrowse(&sc1, kDNSServiceFlagsShareConnection, opinterface, typ, dom, zonedata_browse, NULL);
         break;
 
@@ -2201,6 +2180,7 @@ int main(int argc, char **argv)
         if (dom[0] == '.' && dom[1] == 0) dom = "local";               // We allow '.' on the command line as a synonym for "local"
         printf("Lookup %s.%s.%s\n", argv[opi+0], typ, dom);
         if (operation == 'l') flags |= kDNSServiceFlagsWakeOnResolve;
+        callName = "DNSServiceResolve";
         err = DNSServiceResolve(&client, flags, opinterface, argv[opi+0], typ, dom, resolve_reply, NULL);
         break;
     }
@@ -2210,23 +2190,28 @@ int main(int argc, char **argv)
         dom = (argc < opi+3) ? "" : argv[opi+2];
         typ = gettype(buffer, typ);
         if (dom[0] == '.' && dom[1] == 0) dom[0] = 0;               // We allow '.' on the command line as a synonym for empty string
-        err = RegisterService(&client, argv[opi+0], typ, dom, NULL, argv[opi+3], argc-(opi+4), argv+(opi+4), flags);
+        err = RegisterService(&client, argv[opi+0], typ, dom, NULL, argv[opi+3], argc-(opi+4), argv+(opi+4), flags, &callName);
         break;
 
 
     case 'P':   if (argc < opi+6) goto Fail;
         err = DNSServiceCreateConnection(&client_pa);
         if (err) { fprintf(stderr, "DNSServiceCreateConnection returned %d\n", err); return(err); }
+        callName = "DNSServiceRegisterRecord";
         err = RegisterProxyAddressRecord(client_pa, argv[opi+4], argv[opi+5], flags);
         if (err) break;
-        err = RegisterService(&client, argv[opi+0], gettype(buffer, argv[opi+1]), argv[opi+2], argv[opi+4], argv[opi+3], argc-(opi+6), argv+(opi+6), flags);
+        err = RegisterService(&client, argv[opi+0], gettype(buffer, argv[opi+1]), argv[opi+2], argv[opi+4], argv[opi+3], argc-(opi+6), argv+(opi+6), flags, &callName);
         break;
 
     case 'q':
     case 'Q':
     case 'C':   {
         uint16_t rrtype, rrclass;
-        flags |= kDNSServiceFlagsReturnIntermediates;
+        // For the exitWhenNoMoreComing test case, we do not want intermediates, since this would result in
+        // a premature exit.
+        if (!exitWhenNoMoreComing) {
+            flags |= kDNSServiceFlagsReturnIntermediates;
+        }
         if (operation == 'q')
             flags |= kDNSServiceFlagsSuppressUnusable;
         if (enable_dnssec)
@@ -2237,6 +2222,7 @@ int main(int argc, char **argv)
         rrclass = (argc <= opi+2) ? kDNSServiceClass_IN : GetRRClass(argv[opi+2]);
         if (rrtype == kDNSServiceType_TXT || rrtype == kDNSServiceType_PTR)
             flags |= kDNSServiceFlagsLongLivedQuery;
+        callName = "DNSServiceQueryRecord";
         err = DNSServiceQueryRecord(&client, flags, opinterface, argv[opi+0], rrtype, rrclass, qr_reply, NULL);
         break;
     }
@@ -2247,6 +2233,7 @@ int main(int argc, char **argv)
         Opaque16 registerPort = { { 0x12, 0x34 } };
         static const char TXT[] = "\xC" "First String" "\xD" "Second String" "\xC" "Third String";
         printf("Registering Service Test._testupdate._tcp.local.\n");
+        callName = "DNSServiceRegister";
         err = DNSServiceRegister(&client, 0, opinterface, "Test", "_testupdate._tcp.", "", NULL, registerPort.NotAnInteger, sizeof(TXT)-1, TXT, reg_reply, NULL);
         break;
     }
@@ -2258,6 +2245,7 @@ int main(int argc, char **argv)
         for (i=0; i<sizeof(TXT); i++)
             if ((i & 0x1F) == 0) TXT[i] = 0x1F;else TXT[i] = 'A' + (i >> 5);
         printf("Registering Service Test._testlargetxt._tcp.local.\n");
+        callName = "DNSServiceRegister";
         err = DNSServiceRegister(&client, 0, opinterface, "Test", "_testlargetxt._tcp.", "", NULL, registerPort.NotAnInteger, sizeof(TXT), TXT, reg_reply, NULL);
         break;
     }
@@ -2268,8 +2256,13 @@ int main(int argc, char **argv)
         static const char TXT1[] = "\xC" "First String"  "\xD" "Second String" "\xC" "Third String";
         static const char TXT2[] = "\xD" "Fourth String" "\xC" "Fifth String"  "\xC" "Sixth String";
         printf("Registering Service Test._testdualtxt._tcp.local.\n");
+        callName = "DNSServiceRegister";
         err = DNSServiceRegister(&client, flags, opinterface, "Test", "_testdualtxt._tcp.", "", NULL, registerPort.NotAnInteger, sizeof(TXT1)-1, TXT1, reg_reply, NULL);
-        if (!err) err = DNSServiceAddRecord(client, &record, flags, kDNSServiceType_TXT, sizeof(TXT2)-1, TXT2, 0);
+        if (!err)
+        {
+            callName = "DNSServiceAddRecord";
+            err = DNSServiceAddRecord(client, &record, flags, kDNSServiceType_TXT, sizeof(TXT2)-1, TXT2, 0);
+        }
         break;
     }
 
@@ -2278,14 +2271,22 @@ int main(int argc, char **argv)
         Opaque16 registerPort = { { pid >> 8, pid & 0xFF } };
         static const char TXT[] = "\x09" "Test Data";
         printf("Registering Service Test._testtxt._tcp.local.\n");
+        callName = "DNSServiceRegister";
         err = DNSServiceRegister(&client, 0, opinterface, "Test", "_testtxt._tcp.", "", NULL, registerPort.NotAnInteger, 0, NULL, reg_reply, NULL);
-        if (!err) err = DNSServiceUpdateRecord(client, NULL, 0, sizeof(TXT)-1, TXT, 0);
+        if (!err)
+        {
+            callName = "DNSServiceUpdateRecord";
+            err = DNSServiceUpdateRecord(client, NULL, 0, sizeof(TXT)-1, TXT, 0);
+        }
         break;
     }
 
     case 'X':   {
         if (argc == opi)                // If no arguments, just fetch IP address
+        {
+            callName = "DNSServiceNATPortMappingCreate";
             err = DNSServiceNATPortMappingCreate(&client, 0, 0, 0, 0, 0, 0, port_mapping_create_reply, NULL);
+        }
         else if (argc >= opi+2 && atoi(argv[opi+0]) == 0)
         {
             DNSServiceProtocol prot  = GetProtocol(argv[opi+0]);                                    // Must specify TCP or UDP
@@ -2294,6 +2295,7 @@ int main(int argc, char **argv)
             uint32_t ttl             = (argc < opi+4) ? 0 : atoi(argv[opi+3]);              // Optional desired lease lifetime
             Opaque16 intp = { { IntPortAsNumber >> 8, IntPortAsNumber & 0xFF } };
             Opaque16 extp = { { ExtPortAsNumber >> 8, ExtPortAsNumber & 0xFF } };
+            callName = "DNSServiceNATPortMappingCreate";
             err = DNSServiceNATPortMappingCreate(&client, 0, 0, prot, intp.NotAnInteger, extp.NotAnInteger, ttl, port_mapping_create_reply, NULL);
         }
         else goto Fail;
@@ -2302,19 +2304,24 @@ int main(int argc, char **argv)
 
     case 'G':   {
         flags |= kDNSServiceFlagsReturnIntermediates;
+        if (enable_dnssec)
+            flags |= kDNSServiceFlagsEnableDNSSEC;
 
         if (argc != opi+2)
             goto Fail;
         else
+        {
+            callName = "DNSServiceGetAddrInfo";
             err = DNSServiceGetAddrInfo(&client, flags, opinterface, GetProtocol(argv[opi+0]), argv[opi+1], addrinfo_reply, NULL);
+        }
         break;
     }
 
     case 'S':   {
         Opaque16 registerPort = { { 0x23, 0x45 } };                 // 9029 decimal
-        unsigned char txtrec[16] = "\xF" "/path=test.html";
+        unsigned char MDNS_NONSTRING txtrec[16] = "\xF" "/path=test.html";
         DNSRecordRef rec;
-        unsigned char nulrec[4] = "1234";
+        unsigned char MDNS_NONSTRING nulrec[4] = "1234";
 
         err = DNSServiceCreateConnection(&client);
         if (err) { fprintf(stderr, "DNSServiceCreateConnection failed %ld\n", (long int)err); return (-1); }
@@ -2348,51 +2355,41 @@ int main(int argc, char **argv)
         uint32_t v;
         uint32_t size = sizeof(v);
         err = DNSServiceGetProperty(kDNSServiceProperty_DaemonVersion, &v, &size);
-        if (err) fprintf(stderr, "DNSServiceGetProperty failed %ld\n", (long int)err);
-        else printf("Currently running daemon (system service) is version %d.%d.%d\n",  v / 10000, v / 100 % 100, v % 100);
+        if (err)
+        {
+            fprintf(stderr, "DNSServiceGetProperty failed %ld\n", (long int)err);
+        }
+        else
+        {
+            // Version strings are of the form x[.y[.z]].
+            // Newer version strings are encoded as (x * 1000000) + (y * 1000) + z, where 0 ≤ y,z ≤ 999.
+            // Older version strings were encoded as (x * 10000) + (y * 100) + z, where 0 ≤ y,z ≤ 99.
+            uint32_t x, y, z;
+            if (v > DNS_SD_ORIGINAL_ENCODING_VERSION_NUMBER_MAX)
+            {
+                x = v / 1000000;
+                y = (v / 1000) % 1000;
+                z = v % 1000;
+            }
+            else
+            {
+                x = v / 10000;
+                y = (v / 100) % 100;
+                z = v % 100;
+            }
+            printf("Currently running daemon (system service) is version %u.%u.%u\n", x, y, z);
+        }
         exit(0);
     }
-#ifdef APPLE_OSX_mDNSResponder
-    case 'O': {
-        // check if the user specifies the flag "-compress"
-        uint8_t if_compress_state_dump = 0;
-        uint8_t if_dump_to_stdout = 0;
-
-        if (argc > opi+1) {
-            printf("dns-sd: illegal option count\n");
-            goto Fail;
-        }
-
-        if (argc == opi+1) {
-            const char *param = argv[opi];
-            if (strcasecmp("-compress", param) == 0) {
-                if_compress_state_dump = 1;
-            } else if (strcasecmp("-stdout", param) == 0) {
-                if_dump_to_stdout = 1;
-            } else {
-                printf("dns-sd: illegal option %s \n", param);
-                goto Fail;
-            }
-        }
-        handle_state_dump_request(if_compress_state_dump, if_dump_to_stdout);
-        err = kDNSServiceErr_NoError;
-        break;
-    }
-#endif // APPLE_OSX_mDNSResponder
 
     case 'H': goto Fail;
 
     default: goto Fail;
     }
-#ifdef APPLE_OSX_mDNSResponder
-    // state dump does not need to create DNSServiceRef, so we can return directly here without cleaning up.
-    if (operation == 'O')
-        return 0;
-#endif // APPLE_OSX_mDNSResponder
 
     if (!client || err != kDNSServiceErr_NoError)
     {
-        fprintf(stderr, "DNSService call failed %ld%s\n", (long int)err,
+        fprintf(stderr, "%s failed %ld%s\n", callName, (long int)err,
             (err == kDNSServiceErr_ServiceNotRunning) ? " (Service Not Running)" : "");
         return (-1);
     }
@@ -2411,80 +2408,13 @@ Fail:
     return 0;
 }
 
-#ifdef APPLE_OSX_mDNSResponder
-/*
- *  if_compress_state_dump and if_dump_to_stdout cannot be set at the same time.
- */
-static void handle_state_dump_request(uint8_t if_compress_state_dump, uint8_t if_dump_to_stdout)
-{
-    // create xpc connection to the xpc server for log utility
-    xpc_connection_t log_utility_connection =  xpc_connection_create_mach_service(kDNSLogUtilityService, dispatch_get_main_queue(), XPC_CONNECTION_MACH_SERVICE_PRIVILEGED);
-    xpc_connection_set_event_handler(log_utility_connection, ^(xpc_object_t event){
-        printf("Connecting to %s, status: %s\n", kDNSLogUtilityService, xpc_dictionary_get_string(event, XPC_ERROR_KEY_DESCRIPTION));
-    });
-    xpc_connection_resume(log_utility_connection);
-
-    // set option for the state dump
-    xpc_object_t xpc_dict = xpc_dictionary_create(NULL, NULL, 0);
-    uint64_t dump_option;
-    if (if_compress_state_dump) {
-        dump_option = full_state_with_compression;
-    }
-    else if (if_dump_to_stdout) {
-        // we pass the stdout directly to xpc server
-        dump_option = full_state_to_stdout;
-        xpc_dictionary_set_fd(xpc_dict, kDNSStateDumpFD, STDOUT_FILENO);
-    }
-    else {
-        dump_option = full_state;
-    }
-
-    xpc_dictionary_set_uint64(xpc_dict, kDNSStateDump, dump_option);
-
-    // send the request and handle the response from xpc server
-    xpc_connection_send_message_with_reply(log_utility_connection, xpc_dict, dispatch_get_main_queue(), ^(xpc_object_t recv_msg){
-        xpc_type_t msg_type = xpc_get_type(recv_msg);
-
-        if (msg_type != XPC_TYPE_DICTIONARY) {
-            printf("Received unexpected reply from daemon, error: \"%s\"\nUnexpected reply Contents:\n%s\n",
-                   xpc_dictionary_get_string(recv_msg, XPC_ERROR_KEY_DESCRIPTION), xpc_copy_description(recv_msg));
-            exit(1);
-        }
-
-        // get the response dictionary
-        uint32_t return_code = (uint32_t)xpc_dictionary_get_uint64(recv_msg, kDNSDaemonReply);
-        if (return_code != kDNSMsg_NoError) {
-            const char *error_description = xpc_dictionary_get_string(recv_msg, kDNSErrorDescription);
-            printf("XPC service returns error, description: %s\n", error_description);
-            exit(1);
-        }
-
-        // print the state information returned from the XPC server
-        if (dump_option != full_state_to_stdout) {
-            const char *path = xpc_dictionary_get_string(recv_msg, kDNSDumpFilePath);
-            printf("State Dump Is Saved to: %s\n", path);
-        }
-
-        int64_t time_used = xpc_dictionary_get_int64(recv_msg, kDNSStateDumpTimeUsed);
-        printf("             Time Used: %" PRId64 " ms\n", time_used);
-
-        xpc_release(xpc_dict);
-        exit(0);
-    });
-
-    dispatch_main();
-}
-#endif // APPLE_OSX_mDNSResponder
-
-// Note: The C preprocessor stringify operator ('#') makes a string from its argument, without macro expansion
-// e.g. If "version" is #define'd to be "4", then STRINGIFY_AWE(version) will return the string "version", not "4"
-// To expand "version" to its value before making the string, use STRINGIFY(version) instead
-#define STRINGIFY_ARGUMENT_WITHOUT_EXPANSION(s) # s
-#define STRINGIFY(s) STRINGIFY_ARGUMENT_WITHOUT_EXPANSION(s)
 
 // NOT static -- otherwise the compiler may optimize it out
 // The "@(#) " pattern is a special prefix the "what" command looks for
-const char VersionString_SCCS[] = "@(#) dns-sd " STRINGIFY(mDNSResponderVersion) " (" __DATE__ " " __TIME__ ")";
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdate-time"
+const char VersionString_SCCS[] = MDNSRESPONDER_SCCS_VERSION_STRING(dns-sd);
+#pragma GCC diagnostic pop
 
 #if _BUILDING_XCODE_PROJECT_
 // If the process crashes, then this string will be magically included in the automatically-generated crash log

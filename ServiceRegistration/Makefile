@@ -23,57 +23,67 @@ else
   INSTALL_PREFIX=$(DESTDIR)/usr
 endif
 
-CP?=/bin/cp
+INSTALL?=install
 
+INCLUDEDIRS=-I../mDNSShared -I../mDNSMacOSX/xpc_services -I../DSO -I../mDNSCore -I../mDNSShared/utilities
 ifeq ($(os),x)
-SRPCFLAGS = -O0 -g -Wall -Werror -I../mDNSCore -I/usr/local/include -I. -I../mDNSShared -I../DSO -MMD -MF .depfile-${notdir $<} -DUSE_KQUEUE -DHAVE_SOCKADDR_DL -DGENKEY_PROGRAM=$(GENKEY) -DCERTWRITE_PROGRAM=$(CERTWRITE) -DEXCLUDE_TLS -D__APPLE_USE_RFC_3542 -DIOLOOP_MACOS
+SRPCFLAGS = -O0 -g -Wall -Werror -I../mDNSCore -I/usr/local/include -I. -I../mDNSMacOSX/Private $(INCLUDEDIRS) -I../DSO -MMD -MF .depfile-${notdir $@} -DUSE_KQUEUE -DHAVE_SOCKADDR_DL -DGENKEY_PROGRAM=$(GENKEY) -DCERTWRITE_PROGRAM=$(CERTWRITE) -DEXCLUDE_TLS -DPOSIX_BUILD -D__APPLE_USE_RFC_3542 -DSTANDALONE -DMDNS_NO_STRICT=1
 SRPLDOPTS = -framework CoreServices -framework Security -framework CoreFoundation -framework Network
 HMACOBJS     = $(OBJDIR)/hmac-macos.o
-SIGNOBJS     = $(OBJDIR)/sign-macos.o 
+SIGNOBJS     = $(OBJDIR)/sign-macos.o $(OBJDIR)/srp-filedata.o
 VERIFYOBJS   = $(OBJDIR)/verify-macos.o
-TLSOBJS      =
-IOOBJS       = $(OBJDIR)/macos-ioloop.o $(OBJDIR)/posix.o
-IOWOTLSOBJS  = $(OBJDIR)/macos-ioloop.o $(OBJDIR)/posix.o
+TLSOBJS      = $(OBJDIR)/tls-macos.o
+IOOBJS       = $(OBJDIR)/ioloop.o $(OBJDIR)/posix.o $(OBJDIR)/ioloop-common.o
+IOWOTLSOBJS  = $(OBJDIR)/ioloop.o $(OBJDIR)/posix.o
 else ifeq ($(os), linux)
-SRPCFLAGS = -DMDNS_UDS_SERVERPATH=\"/var/run/mdnsd\" -O0 -g -Wall -Werror -DSTANDALONE -I../mDNSCore -I/usr/local/include -I. -I../mDNSShared -I../DSO -MMD -MF .depfile-${notdir $<} -DNOT_HAVE_SA_LEN -DUSE_SELECT -DUSE_INOTIFY -DGENKEY_PROGRAM=$(GENKEY) -DCERTWRITE_PROGRAM=$(CERTWRITE) -DNO_KEYCHAIN
-SRPLDOPTS = /usr/local/lib/libmbedtls.a /usr/local/lib/libmbedx509.a /usr/local/lib/libmbedcrypto.a 
-#SRPLDOPTS = -lmbedcrypto -lmbedtls -lmbedx509
-HMACOBJS     = $(OBJDIR)/hmac-mbedtls.o
-SIGNOBJS     = $(OBJDIR)/sign-mbedtls.o 
-VERIFYOBJS   = $(OBJDIR)/verify-mbedtls.o
-TLSOBJS      = $(OBJDIR)/tls-mbedtls.o
-IOOBJS       = $(OBJDIR)/ioloop.o $(TLSOBJS)
-IOWOTLSOBJS  = $(OBJDIR)/ioloop-notls.o
-else ifeq ($(os), linux-uclibc)
-SRPCFLAGS = -DMDNS_UDS_SERVERPATH=\"/var/run/mdnsd\" -O0 -g -Wall -Werror -DSTANDALONE -I../mDNSCore -I/usr/local/include -I. -I../mDNSShared -I../DSO -MMD -MF .depfile-${notdir $<} -DNOT_HAVE_SA_LEN -DUSE_SELECT -DLINUX_GETENTROPY -DGENKEY_PROGRAM=$(GENKEY) -DCERTWRITE_PROGRAM=$(CERTWRITE) -DNO_KEYCHAIN
+SRPCFLAGS = -DMDNS_UDS_SERVERPATH=\"/var/run/mdnsd\" -O0 -g -Wall -Werror -DSTANDALONE -I../mDNSCore -I/usr/local/include -I. -I../mDNSMacOSX/Private $(INCLUDEDIRS) -I../DSO -MMD -MF .depfile-${notdir $@} -DNOT_HAVE_SA_LEN -DUSE_SELECT -DUSE_INOTIFY -DGENKEY_PROGRAM=$(GENKEY) -DCERTWRITE_PROGRAM=$(CERTWRITE) -DLINUX -DSRP_CRYPTO_MBEDTLS -DPOSIX_BUILD -DMDNS_NO_STRICT
+#SRPLDOPTS = /usr/local/lib/libmbedtls.a /usr/local/lib/libmbedx509.a /usr/local/lib/libmbedcrypto.a -lbsd
 SRPLDOPTS = -lmbedcrypto -lmbedtls -lmbedx509
 HMACOBJS     = $(OBJDIR)/hmac-mbedtls.o
-SIGNOBJS     = $(OBJDIR)/sign-mbedtls.o 
+SIGNOBJS     = $(OBJDIR)/sign-mbedtls.o $(OBJDIR)/srp-filedata.o
 VERIFYOBJS   = $(OBJDIR)/verify-mbedtls.o
 TLSOBJS      = $(OBJDIR)/tls-mbedtls.o
-IOOBJS       = $(OBJDIR)/ioloop.o $(TLSOBJS)
-IOWOTLSOBJS  = $(OBJDIR)/ioloop-notls.o
-else ifeq ($(os), raspbian)
-SRPCFLAGS = -DMDNS_UDS_SERVERPATH=\"/var/run/mdnsd\" -O0 -g -Wall -Werror -DSTANDALONE -I../mDNSCore -I/usr/local/include -I. -I../mDNSShared -I../DSO -MMD -MF .depfile-${notdir $<} -DNOT_HAVE_SA_LEN -DUSE_SELECT -DLINUX_GETENTROPY -DGENKEY_PROGRAM=$(GENKEY) -DCERTWRITE_PROGRAM=$(CERTWRITE) -DNO_KEYCHAIN
-SRPLDOPTS = /usr/local/lib/libmbedtls.a /usr/local/lib/libmbedx509.a /usr/local/lib/libmbedcrypto.a 
+IOOBJS       = $(OBJDIR)/ioloop.o $(OBJDIR)/posix.o $(TLSOBJS) $(OBJDIR)/ioloop-common.o
+IOWOTLSOBJS  = $(OBJDIR)/ioloop-notls.o $(OBJDIR)/posix.o
+KEYDUMP      = $(BUILDDIR)/keydump
+else ifeq ($(os), linux-uclibc)
+SRPCFLAGS = -DMDNS_UDS_SERVERPATH=\"/var/run/mdnsd\" -O0 -g -Wall -Werror -DSTANDALONE -I../mDNSCore -I/usr/local/include -I. -I../mDNSMacOSX/Private $(INCLUDEDIRS) -I../DSO -MMD -MF .depfile-${notdir $@} -DNOT_HAVE_SA_LEN -DUSE_SELECT -DLINUX_GETENTROPY -DGENKEY_PROGRAM=$(GENKEY) -DCERTWRITE_PROGRAM=$(CERTWRITE) -DLINUX -DSRP_CRYPTO_MBEDTLS -DPOSIX_BUILD -DMDNS_NO_STRICT
+SRPLDOPTS = -lmbedcrypto -lmbedtls -lmbedx509 -lbsd
 HMACOBJS     = $(OBJDIR)/hmac-mbedtls.o
-SIGNOBJS     = $(OBJDIR)/sign-mbedtls.o 
+SIGNOBJS     = $(OBJDIR)/sign-mbedtls.o $(OBJDIR)/srp-filedata.o
 VERIFYOBJS   = $(OBJDIR)/verify-mbedtls.o
 TLSOBJS      = $(OBJDIR)/tls-mbedtls.o
-IOOBJS       = $(OBJDIR)/ioloop.o $(TLSOBJS)
-IOWOTLSOBJS  = $(OBJDIR)/ioloop-notls.o
+IOOBJS       = $(OBJDIR)/ioloop.o $(OBJDIR)/posix.o $(TLSOBJS) $(OBJDIR)/ioloop-common.o
+IOWOTLSOBJS  = $(OBJDIR)/ioloop-notls.o $(OBJDIR)/posix.o
+KEYDUMP      = $(BUILDDIR)/keydump
+else ifeq ($(os), raspbian)
+ifdef ASAN
+SRPCFLAGS    = -DMDNS_UDS_SERVERPATH=\"/var/run/mdnsd\" -O0 -g -Wall -Werror -DSTANDALONE -I../mDNSCore -I/usr/local/include -I. -I../mDNSMacOSX/Private $(INCLUDEDIRS) -I../DSO -MMD -MF .depfile-${notdir $@} -DNOT_HAVE_SA_LEN -DUSE_SELECT -DGENKEY_PROGRAM=$(GENKEY) -DCERTWRITE_PROGRAM=$(CERTWRITE) -DLINUX -DRPI -DSRP_CRYPTO_MBEDTLS -DPOSIX_BUILD -fsanitize=address -DMDNS_NO_STRICT
+SRPLDOPTS    = -lasan -lmbedtls -lmbedx509 -lmbedcrypto -lbsd
+else
+SRPCFLAGS    = -DMDNS_UDS_SERVERPATH=\"/var/run/mdnsd\" -O0 -g -Wall -Werror -DSTANDALONE -I../mDNSCore -I/usr/local/include -I. -I../mDNSMacOSX/Private $(INCLUDEDIRS) -I../DSO -MMD -MF .depfile-${notdir $@} -DNOT_HAVE_SA_LEN -DUSE_SELECT -DGENKEY_PROGRAM=$(GENKEY) -DCERTWRITE_PROGRAM=$(CERTWRITE) -DLINUX -DRPI -DSRP_CRYPTO_MBEDTLS -DPOSIX_BUILD -DMDNS_NO_STRICT
+SRPLDOPTS    = -lmbedtls -lmbedx509 -lmbedcrypto -lbsd
+endif
+HMACOBJS     = $(OBJDIR)/hmac-mbedtls.o
+SIGNOBJS     = $(OBJDIR)/sign-mbedtls.o $(OBJDIR)/srp-filedata.o
+VERIFYOBJS   = $(OBJDIR)/verify-mbedtls.o
+TLSOBJS      = $(OBJDIR)/tls-mbedtls.o
+IOOBJS       = $(OBJDIR)/ioloop.o $(OBJDIR)/posix.o $(TLSOBJS) $(OBJDIR)/ioloop-common.o
+IOWOTLSOBJS  = $(OBJDIR)/ioloop-notls.o $(OBJDIR)/posix.o
+KEYDUMP      = $(BUILDDIR)/keydump
 else
 SRPCFLAGS=$(os) $(os_id)
 endif
 
-all:	setup $(BUILDDIR)/srp-client $(BUILDDIR)/srp-mdns-proxy $(BUILDDIR)/keydump $(BUILDDIR)/dnssd-proxy $(BUILDDIR)/srp-dns-proxy # $(BUILDDIR)/dnssd-relay
+all:	setup $(BUILDDIR)/srp-client $(BUILDDIR)/srp-mdns-proxy $(KEYDUMP) $(BUILDDIR)/dnssd-proxy # $(BUILDDIR)/srp-dns-proxy $(BUILDDIR)/dnssd-relay
 
 install: all
-	$(CP) $(BUILDDIR)/srp-client $(INSTALL_PREFIX)/sbin
-	$(CP) $(BUILDDIR)/srp-dns-proxy $(INSTALL_PREFIX)/sbin
-	$(CP) $(BUILDDIR)/srp-mdns-proxy $(INSTALL_PREFIX)/sbin
-	$(CP) $(BUILDDIR)/dnssd-proxy $(INSTALL_PREFIX)/sbin
-	$(CP) $(BUILDDIR)/keydump $(INSTALL_PREFIX)/bin
+	$(INSTALL) -D $(BUILDDIR)/srp-client $(INSTALL_PREFIX)/sbin/srp-client
+	$(INSTALL) -D $(BUILDDIR)/srp-mdns-proxy $(INSTALL_PREFIX)/sbin/srp-mdns-proxy
+	$(INSTALL) -D $(BUILDDIR)/keydump $(INSTALL_PREFIX)/bin/keydump
+	$(INSTALL) -D $(BUILDDIR)/dnssd-proxy $(INSTALL_PREFIX)/sbin/dnssd-proxy
+	$(INSTALL) -D $(BUILDDIR)/srp-dns-proxy $(INSTALL_PREFIX)/sbin/srp-dns-proxy
+#	$(INSTALL) -D $(BUILDDIR)/dnssd-relay $(INSTALL_PREFIX)/sbin/dnssd-relay
 
 # 'setup' sets up the build directory structure the way we want
 setup:
@@ -85,64 +95,79 @@ clean:
 	@if test -d $(OBJDIR)   ; then rm -r $(OBJDIR)   ; fi
 	@if test -d $(BUILDDIR) ; then rm -r $(BUILDDIR) ; fi
 
-SIMPLEOBJS   = $(OBJDIR)/towire.o $(SIGNOBJS)
-DSOOBJS      = $(OBJDIR)/dso.o
-MDNSOBJS     = $(OBJDIR)/dnssd_clientstub.o $(OBJDIR)/dnssd_ipc.o
+SIMPLEOBJS   = $(OBJDIR)/towire.o $(SIGNOBJS) $(OBJDIR)/srp-log.o
+DSOOBJS      = $(OBJDIR)/dso.o $(OBJDIR)/dso-utils.o
+MDNSOBJS     = $(OBJDIR)/dnssd_clientstub.o $(OBJDIR)/dnssd_ipc.o $(OBJDIR)/dnssd_clientlib.o
 FROMWIREOBJS = $(OBJDIR)/fromwire.o $(VERIFYOBJS) $(OBJDIR)/wireutils.o
 CFOBJS       = $(OBJDIR)/config-parse.o
-
 $(BUILDDIR)/dnssd-relay:  $(OBJDIR)/dnssd-relay.o $(DSOOBJS) $(IOOBJS) $(CFOBJS)
 	$(CC) -o $@ $+ $(SRPLDOPTS)
 
 $(BUILDDIR)/dnssd-proxy:  $(OBJDIR)/dnssd-proxy.o $(SIMPLEOBJS) $(DSOOBJS) $(MDNSOBJS) $(FROMWIREOBJS) $(IOOBJS) $(CFOBJS)
 	$(CC) -o $@ $+ $(SRPLDOPTS)
 
-$(BUILDDIR)/srp-client:	$(OBJDIR)/srp-ioloop.o $(OBJDIR)/srp-client.o $(SIMPLEOBJS) $(IOWOTLSOBJS) $(CFOBJS)
+$(BUILDDIR)/srp-client:	$(OBJDIR)/srp-ioloop.o $(OBJDIR)/srp-client.o $(OBJDIR)/dnssd_clientlib.o $(SIMPLEOBJS) $(IOWOTLSOBJS) $(CFOBJS) $(DSOOBJS) $(FROMWIREOBJS)
 	$(CC) -o $@ $+ $(SRPLDOPTS)
 
 $(BUILDDIR)/srp-dns-proxy:	$(OBJDIR)/srp-dns-proxy.o $(OBJDIR)/srp-parse.o $(SIMPLEOBJS) $(FROMWIREOBJS) $(IOOBJS) $(HMACOBJS) $(CFOBJS)
 	$(CC) -o $@ $+ $(SRPLDOPTS)
 
-$(BUILDDIR)/srp-mdns-proxy:	$(OBJDIR)/srp-mdns-proxy.o $(OBJDIR)/srp-parse.o $(MDNSOBJS) $(SIMPLEOBJS) $(FROMWIREOBJS) $(IOOBJS) $(HMACOBJS) $(CFOBJS)
+$(BUILDDIR)/srp-mdns-proxy:	$(OBJDIR)/srp-mdns-proxy.o $(OBJDIR)/srp-parse.o $(OBJDIR)/combined-dnssd-proxy.o $(OBJDIR)/srp-replication.o $(MDNSOBJS) $(SIMPLEOBJS) $(DSOOBJS) $(FROMWIREOBJS) $(IOOBJS) $(HMACOBJS) $(CFOBJS)
 	$(CC) -o $@ $+ $(SRPLDOPTS)
 
-$(BUILDDIR)/keydump:	$(OBJDIR)/keydump.o $(SIMPLEOBJS) $(FROMWIREOBJS) $(IOOBJS)
+$(BUILDDIR)/keydump:	$(OBJDIR)/keydump.o $(MDNSOBJS) $(SIMPLEOBJS) $(FROMWIREOBJS) $(IOOBJS)
 	$(CC) -o $@ $+ $(SRPLDOPTS)
 
 $(OBJDIR)/dso.o:	../DSO/dso.c
-	$(CC) -o $@ $(SRPCFLAGS) $(CFLAGS) -c -I. -I../mDNSShared $<
+	$(CC) -o $@ $(SRPCFLAGS) $(CFLAGS) -c -I. $(INCLUDEDIRS) $<
 
 $(OBJDIR)/dnssd_clientstub.o:  ../mDNSShared/dnssd_clientstub.c
-	$(CC) -o $@ $(SRPCFLAGS) $(CFLAGS) -c -I. -I../mDNSShared $<
+	$(CC) -o $@ $(SRPCFLAGS) $(CFLAGS) -c -I. $(INCLUDEDIRS) $<
+
+$(OBJDIR)/dnssd_clientlib.o:  ../mDNSShared/dnssd_clientlib.c
+	$(CC) -o $@ $(SRPCFLAGS) $(CFLAGS) -c -I. $(INCLUDEDIRS) $<
 
 $(OBJDIR)/dnssd_ipc.o:  ../mDNSShared/dnssd_ipc.c
-	$(CC) -o $@ $(SRPCFLAGS) $(CFLAGS) -c -I. -I../mDNSShared $<
+	$(CC) -o $@ $(SRPCFLAGS) $(CFLAGS) -c -I. $(INCLUDEDIRS) $<
 
 $(OBJDIR)/ioloop-notls.o: ioloop.c
-	$(CC) -o $@ $(SRPCFLAGS) $(CFLAGS) -DEXCLUDE_TLS -c  $<
+	$(CC) -o $@ $(SRPCFLAGS) $(CFLAGS) -DEXCLUDE_TLS -DEXCLUDE_DNSSD_TXN_SUPPORT -c  $<
+
+$(OBJDIR)/cti-proto-noioloop.o: cti-proto.c
+	$(CC) -o $@ $(SRPCFLAGS) $(CFLAGS) -DNO_IOLOOP -c  $<
+
+$(OBJDIR)/dnssd-proxy.o: dnssd-proxy.c
+	$(CC) -o $@ $(SRPCFLAGS) $(CFLAGS) -DSRP_FEATURE_DYNAMIC_CONFIGURATION=0 -DSRP_FEATURE_COMBINED_SRP_DNSSD_PROXY=0 -DSTUB_ROUTER=0 -DTHREAD_DEVICE=0 -DTHREAD_BORDER_ROUTER=0 -DSRP_FEATURE_REPLICATION=0 -c  $<
+
+$(OBJDIR)/combined-dnssd-proxy.o: dnssd-proxy.c
+	$(CC) -o $@ $(SRPCFLAGS) $(CFLAGS) -c  $<
 
 $(OBJDIR)/%.o:	%.c
 	$(CC) -o $@ $(SRPCFLAGS) $(CFLAGS) -c  $<
 
--include .depfile-config-parse.c
--include .depfile-dnssd-proxy.c
--include .depfile-dnssd_clientstub.c
--include .depfile-dnssd_ipc.c
--include .depfile-dso.c
--include .depfile-fromwire.c
--include .depfile-hmac-mbedtls.c
--include .depfile-hmac-macos.c
--include .depfile-ioloop.c
--include .depfile-keydump.c
--include .depfile-sign-mbedtls.c
--include .depfile-sign-macos.c
--include .depfile-srp-client.c
--include .depfile-srp-dns-proxy.c
--include .depfile-srp-ioloop.c
--include .depfile-srp-mdns-proxy.c
--include .depfile-srp-parse.c
--include .depfile-tls-mbedtls.c
--include .depfile-towire.c
--include .depfile-verify-mbedtls.c
--include .depfile-verify-macos.c
--include .depfile-wireutils.c
+-include .depfile-combined-dnssd-proxy.o
+-include .depfile-config-parse.o
+-include .depfile-dnssd_clientlib.o
+-include .depfile-dnssd_clientstub.o
+-include .depfile-dnssd_ipc.o
+-include .depfile-dnssd_clientlib.o
+-include .depfile-dnssd-proxy.o
+-include .depfile-dso.o
+-include .depfile-fromwire.o
+-include .depfile-hmac-mbedtls.o
+-include .depfile-ioloop-common.o
+-include .depfile-ioloop-notls.o
+-include .depfile-ioloop.o
+-include .depfile-keydump.o
+-include .depfile-posix.o
+-include .depfile-sign-mbedtls.o
+-include .depfile-srp-client.o
+-include .depfile-srp-filedata.o
+-include .depfile-srp-ioloop.o
+-include .depfile-srp-mdns-proxy.o
+-include .depfile-srp-parse.o
+-include .depfile-srp-replication.o
+-include .depfile-tls-mbedtls.o
+-include .depfile-towire.o
+-include .depfile-verify-mbedtls.o
+-include .depfile-wireutils.o

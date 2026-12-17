@@ -1,12 +1,12 @@
 /* srp-gw.c
  *
- * Copyright (c) 2019 Apple Computer, Inc. All rights reserved.
+ * Copyright (c) 2019-2022 Apple Computer, Inc. All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
  *
- *     http://www.apache.org/licenses/LICENSE-2.0
+ *     https://www.apache.org/licenses/LICENSE-2.0
  *
  * Unless required by applicable law or agreed to in writing, software
  * distributed under the License is distributed on an "AS IS" BASIS,
@@ -17,6 +17,8 @@
  * Structure definitions for the Service Registration Protocol gateway.
  */
 
+#ifndef SRP_GW_H
+#define SRP_GW_H
 typedef struct subnet subnet_t;
 struct subnet {
     subnet_t *NULLABLE next;
@@ -58,8 +60,10 @@ struct dns_host_description {
 typedef struct service service_t;
 struct service {
     service_t *NULLABLE next;
+    service_t *NULLABLE base_type; // A pointer back in the list, or to self
     dns_rr_t *NONNULL rr; // The service name is rr->name.
     dns_name_t *NONNULL zone;
+    bool consumed; // For compression, says we've already emitted this one.
 };
 
 typedef struct service_instance service_instance_t;
@@ -71,6 +75,7 @@ struct service_instance {
     service_t *NONNULL service;
     int num_instances;
     dns_rr_t *NULLABLE srv, *NULLABLE txt;
+    bool skip_update;
 };
 
 // The update_t structure is used to maintain the ongoing state of a particular DNS Update.
@@ -112,7 +117,7 @@ struct update {
     size_t update_max;
     uint8_t fail_rcode;                           // rcode to return after deleting added service instances.
 };
-
+#endif  //SRP_GW_H
 // Local Variables:
 // mode: C
 // tab-width: 4

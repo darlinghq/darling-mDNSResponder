@@ -1,11 +1,11 @@
 /*
- * Copyright (c) 2002-2020 Apple Inc. All rights reserved.
+ * Copyright (c) 2002-2025 Apple Inc. All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
  *
- *     http://www.apache.org/licenses/LICENSE-2.0
+ *     https://www.apache.org/licenses/LICENSE-2.0
  *
  * Unless required by applicable law or agreed to in writing, software
  * distributed under the License is distributed on an "AS IS" BASIS,
@@ -53,6 +53,11 @@
 #ifndef __mDNSEmbeddedAPI_h
 #define __mDNSEmbeddedAPI_h
 
+#ifdef __MINGW32__
+// MinGW defines "#define interface struct" for ObjC compatibility.
+#undef interface
+#endif
+
 #if defined(EFI32) || defined(EFI64) || defined(EFIX64)
 // EFI doesn't have stdarg.h unless it's building with GCC.
 #include "Tiano.h"
@@ -66,12 +71,13 @@
 #include <stdarg.h>     // stdarg.h is required for for va_list support for the mDNS_vsnprintf declaration
 #endif
 
-#if APPLE_OSX_mDNSResponder
-#include <uuid/uuid.h>
-#endif
+#include <inttypes.h>   // for uintptr_t and PRIXPTR
+#include <stddef.h>     // for NULL
+
 
 #include "mDNSFeatures.h"
 #include "mDNSDebug.h"
+#include "general.h"
 
 // ***************************************************************************
 // Feature removal compile options & limited resource targets
@@ -85,13 +91,8 @@
 
 // In order to disable the above features pass the option to your compiler, e.g. -D UNICAST_DISABLED
 
-#if MDNSRESPONDER_SUPPORTS(APPLE, WEB_CONTENT_FILTER)
-#include <WebFilterDNS/WebFilterDNS.h>
-#endif
 
-#if MDNSRESPONDER_SUPPORTS(APPLE, DNSSECv2)
-#include "dnssec_v2_embedded.h"
-#endif // MDNSRESPONDER_SUPPORTS(APPLE, DNSSECv2)
+
 
 // Additionally, the LIMITED_RESOURCES_TARGET compile option will reduce the maximum DNS message sizes.
 
@@ -103,8 +104,16 @@
 #define MaximumRDSize               264
 #endif
 
-#if MDNSRESPONDER_SUPPORTS(APPLE, QUERIER)
-#include "mdns_private.h"
+
+
+
+
+#if __has_feature(objc_fixed_enum) || __has_extension(cxx_fixed_enum) || __has_extension(cxx_strong_enums)
+    #define MDNSRESPONDER_CLOSED_ENUM(NAME, UNDERLYING_TYPE, ...) \
+        typedef enum : UNDERLYING_TYPE {__VA_ARGS__} MDNSRESPONDER_ENUM_ATTR_CLOSED NAME
+#else
+    #define MDNSRESPONDER_CLOSED_ENUM(NAME, UNDERLYING_TYPE, ...) \
+        typedef UNDERLYING_TYPE NAME; enum NAME ## _Enum {__VA_ARGS__} MDNSRESPONDER_ENUM_ATTR_CLOSED
 #endif
 
 #ifdef __cplusplus
@@ -157,9 +166,9 @@ extern "C" {
 #endif
 
 #ifndef fallthrough
- #if __clang__
-  #if __has_c_attribute(fallthrough)
-   #define fallthrough() [[fallthrough]]
+ #if MDNS_COMPILER_IS_CLANG()
+  #if __has_attribute(fallthrough)
+   #define fallthrough() __attribute__((fallthrough))
   #else
    #define fallthrough()
   #endif
@@ -261,7 +270,8 @@ typedef enum                // From RFC 1035
     kDNSType_AXFR,          // 252 Transfer zone of authority
     kDNSType_MAILB,         // 253 Transfer mailbox records
     kDNSType_MAILA,         // 254 Transfer mail agent records
-    kDNSQType_ANY          // Not a DNS type, but a DNS query type, meaning "all types"
+    kDNSQType_ANY,          // Not a DNS type, but a DNS query type, meaning "all types"
+    kDNSType_TSR = 65323    // Time since received, private for now, will update when allocated by IANA
 } DNS_TypeValues;
 
 // ***************************************************************************
@@ -328,7 +338,7 @@ typedef mDNSOpaque48 mDNSEthAddr;       // An Ethernet address is a six-byte opa
 #define bit_set_opaque64(op64, index) (op64.l[((index))/(sizeof(mDNSu32) * mDNSNBBY)] |= (1 << ((index) % (sizeof(mDNSu32) * mDNSNBBY))))
 #define bit_clr_opaque64(op64, index) (op64.l[((index))/(sizeof(mDNSu32) * mDNSNBBY)] &= ~(1 << ((index) % (sizeof(mDNSu32) * mDNSNBBY))))
 #define bit_get_opaque64(op64, index) (op64.l[((index))/(sizeof(mDNSu32) * mDNSNBBY)] & (1 << ((index) % (sizeof(mDNSu32) * mDNSNBBY))))
-    
+
 // Bit operations for opaque 128 bit quantity. Uses the 32 bit quantity(l[4]) to set and clear bits
 #define bit_set_opaque128(op128, index) (op128.l[((index))/(sizeof(mDNSu32) * mDNSNBBY)] |= (1 << ((index) % (sizeof(mDNSu32) * mDNSNBBY))))
 #define bit_clr_opaque128(op128, index) (op128.l[((index))/(sizeof(mDNSu32) * mDNSNBBY)] &= ~(1 << ((index) % (sizeof(mDNSu32) * mDNSNBBY))))
@@ -403,7 +413,9 @@ enum
     mStatus_Timeout                   = -65568,
     mStatus_DefunctConnection         = -65569,
     mStatus_PolicyDenied              = -65570,
-    // -65571 to -65785 currently unused; available for allocation
+    mStatus_NotPermitted              = -65571,     // From kDNSSDAdvertisingProxyStatus_NotPermitted
+    mStatus_StaleData                 = -65572,
+    // -65573 to -65785 currently unused; available for allocation
 
     // udp connection status
     mStatus_HostUnreachErr    = -65786,
@@ -464,11 +476,12 @@ typedef struct { mDNSu8 c[256]; } UTF8str255;       // Null-terminated C string
 
 // Most records have a TTL of 75 minutes, so that their 80% cache-renewal query occurs once per hour.
 // For records containing a hostname (in the name on the left, or in the rdata on the right),
-// like A, AAAA, reverse-mapping PTR, and SRV, we use a two-minute TTL by default, because we don't want
-// them to hang around for too long in the cache if the host in question crashes or otherwise goes away.
+// like A, AAAA, reverse-mapping PTR, and SRV, we previously used a two-minute TTL by default, because we did't want
+// them to hang around for too long in the cache if the host in question crashes or otherwise goes away... but to reduce
+// the multicast traffic required to refresh these records, the same 75 minute TTL is now used for all record types.
 
 #define kStandardTTL (3600UL * 100 / 80)
-#define kHostNameTTL 120UL
+#define kHostNameTTL kStandardTTL           // Was 120UL
 
 // Multicast DNS uses announcements (gratuitous responses) to update peer caches.
 // This means it is feasible to use relatively larger TTL values than we might otherwise
@@ -508,6 +521,8 @@ typedef struct ResourceRecord_struct ResourceRecord;
 typedef struct TCPListener_struct TCPListener;
 typedef struct TCPSocket_struct TCPSocket;
 typedef struct UDPSocket_struct UDPSocket;
+typedef struct TLSContext_struct TLSContext;
+typedef struct TLSServerContext_struct TLSServerContext;
 
 // ***************************************************************************
 #if 0
@@ -572,6 +587,12 @@ typedef packedstruct
     mDNSOpaque16 ethertype;
 } EthernetHeader;           // 14 bytes
 
+// For clang, suppress -Wunaligned-access, which is triggered by the fact that the type of spa is mDNSv4Addr, which
+// isn't a packed union, but it's a member of ARP_EthIP, which is packed. Having an unpacked union as a member of a
+// packed struct is suspicious, but doesn't automatically produce undefined behavior, i.e., the compiler will
+// produce the correct code to deal with the fact that spa may not be on a 4-byte boundary. If the address of any
+// of the members of ARP_EthIP is used, then the -Waddress-of-packed-member warning will be triggered, which is a
+// more useful warning. See <https://github.com/llvm/llvm-project/issues/55520#issuecomment-1128533595>.
 typedef packedstruct
 {
     mDNSOpaque16 hrd;
@@ -580,7 +601,9 @@ typedef packedstruct
     mDNSu8 pln;
     mDNSOpaque16 op;
     mDNSEthAddr sha;
+MDNS_CLANG_IGNORE_UNALIGNED_ACCESS_WARNING_BEGIN()
     mDNSv4Addr spa;
+MDNS_CLANG_IGNORE_UNALIGNED_ACCESS_WARNING_END()
     mDNSEthAddr tha;
     mDNSv4Addr tpa;
 } ARP_EthIP;                // 28 bytes
@@ -791,7 +814,7 @@ typedef enum
 
 typedef packedstruct { mDNSu16 priority; mDNSu16 weight; mDNSIPPort port; domainname target;   } rdataSRV;
 typedef packedstruct { mDNSu16 preference;                                domainname exchange; } rdataMX;
-typedef packedstruct { domainname mbox; domainname txt;                                        } rdataRP;
+typedef       struct { domainname mbox; domainname txt;                                        } rdataRP;
 typedef packedstruct { mDNSu16 preference; domainname map822; domainname mapx400;              } rdataPX;
 
 typedef packedstruct
@@ -807,9 +830,9 @@ typedef packedstruct
 
 typedef enum
 {
-    platform_OSX = 1,   // OSX Platform 
-    platform_iOS,       // iOS Platform 
-    platform_Atv,       // Atv Platform 
+    platform_OSX = 1,   // OSX Platform
+    platform_iOS,       // iOS Platform
+    platform_Atv,       // Atv Platform
     platform_NonApple   // Non-Apple (Windows, POSIX) Platform
 } Platform_t;
 
@@ -820,7 +843,8 @@ typedef enum
 #define kDNSOpt_Lease 2
 #define kDNSOpt_NSID  3
 #define kDNSOpt_Owner 4
-#define kDNSOpt_Trace 65001  // 65001-65534 Reserved for Local/Experimental Use 
+#define kDNSOpt_Trace 65001  // 65001-65534 Reserved for Local/Experimental Use
+#define kDNSOpt_TSR   65002
 
 typedef struct
 {
@@ -847,12 +871,19 @@ typedef struct
     mDNSu32   mDNSv;      // mDNSResponder Version (DNS_SD_H defined in dns_sd.h)
 } TracerOptData;
 
+typedef struct
+{
+    mDNSs32 timeStamp;      // TSR record timestamp
+    mDNSu32 hostkeyHash;    // 32-bit Hostkey Hash value
+    mDNSu16 recIndex;       // Index into the DNS packet of the first answer (1-based)
+} TSROptData;
+
 // Note: rdataOPT format may be repeated an arbitrary number of times in a single resource record
 typedef struct
 {
     mDNSu16 opt;
     mDNSu16 optlen;
-    union { LLQOptData llq; mDNSu32 updatelease; OwnerOptData owner; TracerOptData tracer; } u;
+    union { LLQOptData llq; mDNSu32 updatelease; OwnerOptData owner; TracerOptData tracer; TSROptData tsr; } u;
 } rdataOPT;
 
 // Space needed to put OPT records into a packet:
@@ -861,7 +892,7 @@ typedef struct
 // Lease rdata     8  bytes (opt 2, len 2, lease 4)
 // Owner rdata 12-24  bytes (opt 2, len 2, owner 8-20)
 // Trace rdata     9  bytes (opt 2, len 2, platf 1, mDNSv 4)
-
+// TSR rdata      14  bytes (opt 2, len 2, time 4, hash 4, index 2)
 
 #define DNSOpt_Header_Space                 11
 #define DNSOpt_LLQData_Space               (4 + 2 + 2 + 2 + 8 + 4)
@@ -871,6 +902,7 @@ typedef struct
 #define DNSOpt_OwnerData_ID_Wake_PW4_Space (4 + 2 + 6 + 6 + 4)
 #define DNSOpt_OwnerData_ID_Wake_PW6_Space (4 + 2 + 6 + 6 + 6)
 #define DNSOpt_TraceData_Space             (4 + 1 + 4)
+#define DNSOpt_TSRData_Space               (4 + 4 + 4 + 2)
 
 #define ValidOwnerLength(X) (   (X) == DNSOpt_OwnerData_ID_Space          - 4 || \
                                 (X) == DNSOpt_OwnerData_ID_Wake_Space     - 4 || \
@@ -883,6 +915,7 @@ typedef struct
         (O)->opt == kDNSOpt_LLQ   ? DNSOpt_LLQData_Space   :        \
         (O)->opt == kDNSOpt_Lease ? DNSOpt_LeaseData_Space :        \
         (O)->opt == kDNSOpt_Trace ? DNSOpt_TraceData_Space :        \
+        (O)->opt == kDNSOpt_TSR   ? DNSOpt_TSRData_Space   :        \
         (O)->opt == kDNSOpt_Owner ? DNSOpt_Owner_Space(&(O)->u.owner.HMAC, &(O)->u.owner.IMAC) : 0x10000)
 
 // NSEC record is defined in RFC 4034.
@@ -936,6 +969,7 @@ typedef union
     rdataMX mx;
     mDNSv6Addr ipv6;        // For 'AAAA' record
     rdataSRV srv;
+    mDNSs32 tsr_value;      // For TSR record
     rdataOPT opt[2];        // For EDNS0 OPT record; RDataBody may contain multiple variable-length rdataOPT objects packed together
 } RDataBody;
 
@@ -952,6 +986,7 @@ typedef union
     rdataPX px;             // This is large; not included in the normal RDataBody definition
     mDNSv6Addr ipv6;        // For 'AAAA' record
     rdataSRV srv;
+    mDNSs32 tsr_value;      // For TSR record
     rdataOPT opt[2];        // For EDNS0 OPT record; RDataBody may contain multiple variable-length rdataOPT objects packed together
 } RDataBody2;
 
@@ -1017,7 +1052,7 @@ enum
 
 typedef mDNSu16 NATErr_t;
 
-typedef packedstruct
+typedef struct // packedstruct unnecessary
 {
     mDNSu8 vers;
     mDNSu8 opcode;
@@ -1244,12 +1279,8 @@ typedef enum
                                    // have a matching serviceID
 } ScopeType;
 
-#if !MDNSRESPONDER_SUPPORTS(APPLE, QUERIER)
 typedef mDNSu32 DNSServerFlags;
 #define DNSServerFlag_Delete        (1U << 0)
-#if MDNSRESPONDER_SUPPORTS(APPLE, SYMPTOMS)
-#define DNSServerFlag_Unreachable   (1U << 1)
-#endif
 
 typedef struct DNSServer
 {
@@ -1271,15 +1302,11 @@ typedef struct DNSServer
     mDNSBool isCLAT46;          // True if the interface to this server supports CLAT46.
     domainname domain;          // name->server matching for "split dns"
 } DNSServer;
-#endif
-
-#define kNegativeRecordType_Unspecified 0 // Initializer of ResourceRecord didn't specify why the record is negative.
-#define kNegativeRecordType_NoData      1 // The record's name exists, but there are no records of this type.
 
 struct ResourceRecord_struct
 {
     mDNSu8 RecordType;                  // See kDNSRecordTypes enum.
-    mDNSu8 negativeRecordType;          // If RecordType is kDNSRecordTypePacketNegative, specifies type of negative record.
+    mDNSu8 rcode;                       // If the record was received via DNS, specifies the RCODE of the response message.
     MortalityState mortality;           // Mortality of this resource record (See MortalityState enum)
     mDNSu16 rrtype;                     // See DNS_TypeValues enum.
     mDNSu16 rrclass;                    // See DNS_ClassValues enum.
@@ -1301,21 +1328,8 @@ struct ResourceRecord_struct
                                         // that are interface-specific (e.g. address records, especially linklocal addresses)
     const domainname *name;
     RData           *rdata;             // Pointer to storage for this rdata
-#if MDNSRESPONDER_SUPPORTS(APPLE, QUERIER)
-	mdns_dns_service_t dnsservice;
-	mdns_resolver_type_t protocol;
-#else
     DNSServer       *rDNSServer;        // Unicast DNS server authoritative for this entry; null for multicast
-#endif
 
-#if MDNSRESPONDER_SUPPORTS(APPLE, DNSSECv2)
-    dnssec_result_t dnssec_result;      // DNSSEC validation result of the current resource record.
-                                        // For all DNSSEC-disabled queries, the result would always be dnssec_indeterminate.
-                                        // For DNSSEC-enabled queries, the result would be dnssec_indeterminate,
-                                        // dnssec_secure, dnssec_insecure, or dnssec_bogus, see
-                                        // <https://tools.ietf.org/html/rfc4033#section-5> for the detailed meaning of
-                                        // each state.
-#endif
 };
 
 
@@ -1412,7 +1426,7 @@ struct AuthRecord_struct
     AuthRecord     *Additional1;        // Recommended additional record to include in response (e.g. SRV for PTR record)
     AuthRecord     *Additional2;        // Another additional (e.g. TXT for PTR record)
     AuthRecord     *DependentOn;        // This record depends on another for its uniqueness checking
-    AuthRecord     *RRSet;              // This unique record is part of an RRSet
+    uintptr_t      RRSet;               // This unique record is part of an RRSet
     mDNSRecordCallback *RecordCallback; // Callback function to call for state changes, and to free memory asynchronously on deregistration
     void           *RecordContext;      // Context parameter for the callback function
     mDNSu8 AutoTarget;                  // Set if the target of this record (PTR, CNAME, SRV, etc.) is our host name
@@ -1440,7 +1454,7 @@ struct AuthRecord_struct
     mDNSu8 ImmedUnicast;                // Set if we may send our response directly via unicast to the requester
     mDNSInterfaceID SendNSECNow;        // Set if we need to generate associated NSEC data for this rrname
     mDNSInterfaceID ImmedAnswer;        // Someone on this interface issued a query we need to answer (all-ones for all interfaces)
-#if MDNS_LOG_ANSWER_SUPPRESSION_TIMES
+#if defined(MDNS_LOG_ANSWER_SUPPRESSION_TIMES) && MDNS_LOG_ANSWER_SUPPRESSION_TIMES
     mDNSs32 ImmedAnswerMarkTime;
 #endif
     mDNSInterfaceID ImmedAdditional;    // Hint that we might want to also send this record, just to be helpful
@@ -1460,6 +1474,7 @@ struct AuthRecord_struct
     mDNSu32 UpdateCredits;              // Token-bucket rate limiting of excessive updates
     mDNSs32 NextUpdateCredit;           // Time next token is added to bucket
     mDNSs32 UpdateBlocked;              // Set if update delaying is in effect
+    mDNSs32 TentativeSetTime;           // In platform time units
 
     // Field Group 4: Transient uDNS state for Authoritative Records
     regState_t state;           // Maybe combine this with resrec.RecordType state? Right now it's ambiguous and confusing.
@@ -1490,6 +1505,8 @@ struct AuthRecord_struct
     RData *InFlightRData;
     RData *QueuedRData;
 
+    mDNSs32 TimeRegistered; // The time when the record is registered in platform time units.
+
     // Field Group 5: Large data objects go at the end
     domainname namestorage;
     RData rdatastorage;                 // Normally the storage is right here, except for oversized records
@@ -1514,7 +1531,7 @@ struct AuthRecord_struct
 #define Question_uDNS(Q)   ((Q)->IsUnicastDotLocal || (Q)->ProxyQuestion || \
                             ((Q)->InterfaceID != mDNSInterface_LocalOnly && (Q)->InterfaceID != mDNSInterface_P2P && (Q)->InterfaceID != mDNSInterface_BLE && !(Q)->ForceMCast && !IsLocalDomain(&(Q)->qname)))
 
-// AuthRecordLocalOnly records are registered using mDNSInterface_LocalOnly and 
+// AuthRecordLocalOnly records are registered using mDNSInterface_LocalOnly and
 // AuthRecordP2P records are created by D2DServiceFound events.  Both record types are kept on the same list.
 #define RRLocalOnly(rr) ((rr)->ARType == AuthRecordLocalOnly || (rr)->ARType == AuthRecordP2P)
 
@@ -1533,6 +1550,7 @@ typedef struct ARListElem
     AuthRecord ar;          // Note: Must be last element of structure, to accomodate oversized AuthRecords
 } ARListElem;
 
+
 struct CacheRecord_struct
 {
     CacheRecord    *next;               // Next in list; first element of structure for efficiency reasons
@@ -1543,21 +1561,20 @@ struct CacheRecord_struct
     mDNSs32 TimeRcvd;                   // In platform time units
     mDNSs32 DelayDelivery;              // Set if we want to defer delivery of this answer to local clients
     mDNSs32 NextRequiredQuery;          // In platform time units
-#if MDNSRESPONDER_SUPPORTS(APPLE, CACHE_ANALYTICS)
-    mDNSs32 LastCachedAnswerTime;       // Last time this record was used as an answer from the cache (before a query)
-                                        // In platform time units
-#else
     // Extra four bytes here (on 64bit)
-#endif
     DNSQuestion    *CRActiveQuestion;   // Points to an active question referencing this answer. Can never point to a NewQuestion.
     mDNSs32 LastUnansweredTime;         // In platform time units; last time we incremented UnansweredQueries
     mDNSu8  UnansweredQueries;          // Number of times we've issued a query for this record without getting an answer
+
+#if MDNSRESPONDER_SUPPORTS(COMMON, DNS_PUSH) || 0
+    mDNSBool DNSPushSubscribed;         // Indicate whether the cached record has an active DNS push subscription. If
+                                        // true, the record never expires.
+#endif
+
     mDNSOpaque16 responseFlags;         // Second 16 bit in the DNS response
     CacheRecord    *NextInCFList;       // Set if this is in the list of records we just received with the cache flush bit set
     CacheRecord    *soa;                // SOA record to return for proxy questions
-#if MDNSRESPONDER_SUPPORTS(APPLE, DNSSECv2)
-    void *denial_of_existence_records;  // denial_of_existence_records_t
-#endif // MDNSRESPONDER_SUPPORTS(APPLE, DNSSECv2)
+
 
     mDNSAddr sourceAddress;             // node from which we received this record
     // Size to here is 76 bytes when compiling 32-bit; 104 bytes when compiling 64-bit (now 160 bytes for 64-bit)
@@ -1641,10 +1658,10 @@ struct ServiceRecordSet_struct
     void                *ServiceContext;
     mDNSBool Conflict;              // Set if this record set was forcibly deregistered because of a conflict
 
-    ExtraResourceRecord *Extras;    // Optional list of extra AuthRecords attached to this service registration
+    ExtraResourceRecord *Extras;    // Optional list of extra AuthRecords attached to this service registration. e.g. TSR record
     mDNSu32 NumSubTypes;
     AuthRecord          *SubTypes;
-    mDNSu32             flags;      // saved for subsequent calls to mDNS_RegisterService() if records 
+    mDNSu32             flags;      // saved for subsequent calls to mDNS_RegisterService() if records
                                     // need to be re-registered.
     AuthRecord RR_ADV;              // e.g. _services._dns-sd._udp.local. PTR _printer._tcp.local.
     AuthRecord RR_PTR;              // e.g. _printer._tcp.local.        PTR Name._printer._tcp.local.
@@ -1668,29 +1685,39 @@ struct ServiceRecordSet_struct
 
 typedef struct
 {
-    mDNSs32 Time;
     mDNSInterfaceID InterfaceID;
+    mDNSs32 Time;
     mDNSs32 Type;                           // v4 or v6?
 } DupSuppressInfo;
 
-typedef enum
+typedef struct
 {
+    DupSuppressInfo slots[DupSuppressInfoSize]; // Data structures for keeping track of duplicate query suppressions.
+} DupSuppressState;
+
+MDNS_CLOSED_ENUM(LLQ_State, mDNSu8,
+    LLQ_Invalid = 0,
     // This is the initial state.
     LLQ_Init = 1,
 
     // All of these states indicate that we are doing DNS Push, and haven't given up yet.
-	LLQ_DNSPush_ServerDiscovery = 100,
-	LLQ_DNSPush_Connecting      = 101,
-	LLQ_DNSPush_Established     = 102,
+	LLQ_DNSPush_ServerDiscovery = 10,
+	LLQ_DNSPush_Connecting      = 11,
+	LLQ_DNSPush_Established     = 12,
 
     // All of these states indicate that we are doing LLQ and haven't given up yet.
-    LLQ_InitialRequest   = 200,
-    LLQ_SecondaryRequest = 201,
-    LLQ_Established      = 202,
+    LLQ_InitialRequest   = 20,
+    LLQ_SecondaryRequest = 21,
+    LLQ_Established      = 22,
 
     // If we get here, it means DNS Push isn't available, so we're polling.
-    LLQ_Poll                    = 300
-} LLQ_State;
+    LLQ_Poll                    = 30
+);
+
+#if MDNSRESPONDER_SUPPORTS(COMMON, DNS_PUSH)
+#define DNS_PUSH_IN_PROGRESS(STATE) ((STATE) == LLQ_DNSPush_ServerDiscovery || (STATE) == LLQ_DNSPush_Connecting \
+                                        || (STATE) == LLQ_DNSPush_Established)
+#endif
 
 // LLQ constants
 #define kLLQ_Vers      1
@@ -1714,8 +1741,6 @@ enum
     LLQErr_UnknownErr = 6
 };
 
-enum { NoAnswer_Normal = 0, NoAnswer_Suspended = 1, NoAnswer_Fail = 2 };
-
 typedef enum {
     DNSPushServerDisconnected,
 	DNSPushServerConnectFailed,
@@ -1725,19 +1750,14 @@ typedef enum {
 	DNSPushServerNoDNSPush
 } DNSPushServer_ConnectState;
 
-enum {
-    AllowExpired_None = 0,                  // Don't allow expired answers or mark answers immortal (behave normally)
-    AllowExpired_MakeAnswersImmortal = 1,   // Any answers to this question get marked as immortal
-    AllowExpired_AllowExpiredAnswers = 2    // Allow already expired answers from the cache
-};
-typedef mDNSu8 AllowExpiredState;
-
 #define HMAC_LEN    64
 #define HMAC_IPAD   0x36
 #define HMAC_OPAD   0x5c
 #define MD5_LEN     16
 
 // Internal data structure to maintain authentication information
+
+
 typedef struct DomainAuthInfo
 {
     struct DomainAuthInfo *next;
@@ -1765,74 +1785,66 @@ extern void mDNSPlatformDispatchAsync(mDNS *const m, void *context, AsyncDispatc
 #define NextQSendTime(Q)  ((Q)->LastQTime + (Q)->ThisQInterval)
 #define ActiveQuestion(Q) ((Q)->ThisQInterval > 0 && !(Q)->DuplicateOf)
 #define TimeToSendThisQuestion(Q,time) (ActiveQuestion(Q) && (time) - NextQSendTime(Q) >= 0)
+#define TicksTTL(RR) ((mDNSs32)(RR)->resrec.rroriginalttl * mDNSPlatformOneSecond)
+extern mDNSs32 RRExpireTime(const CacheRecord *cr);
+#define MaxUnansweredQueries 4
+#define MaxTentativeSeconds  5
 
-#if MDNSRESPONDER_SUPPORTS(APPLE, DNSSECv2)
-#define FollowCNAMEOptionDNSSEC(Q)      !(Q)->DNSSECStatus.enable_dnssec
-#else // MDNSRESPONDER_SUPPORTS(APPLE, DNSSECv2)
-#define FollowCNAMEOptionDNSSEC(Q)      mDNStrue
-#endif // MDNSRESPONDER_SUPPORTS(APPLE, DNSSECv2)
-
-// Given the resource record and the question, should we follow the CNAME ?
-#define FollowCNAME(q, rr, AddRecord)   (AddRecord && (q)->qtype != kDNSType_CNAME && \
-                                         (rr)->RecordType != kDNSRecordTypePacketNegative && \
-                                         (rr)->rrtype == kDNSType_CNAME \
-                                         && FollowCNAMEOptionDNSSEC(q))
-
-// RFC 4122 defines it to be 16 bytes 
+// RFC 4122 defines it to be 16 bytes
 #define UUID_SIZE       16
 
-#if MDNSRESPONDER_SUPPORTS(APPLE, METRICS)
-enum
-{
-    ExpiredAnswer_None = 0,                  // No expired answers used
-    ExpiredAnswer_Allowed = 1,               // An expired answer is allowed by this request
-    ExpiredAnswer_AnsweredWithCache = 2,     // Question was answered with a cached answer
-    ExpiredAnswer_AnsweredWithExpired = 3,   // Question was answered with an expired answer
-    ExpiredAnswer_ExpiredAnswerChanged = 4,  // Expired answer changed on refresh
-    
-    ExpiredAnswer_EnumCount
-};
-typedef mDNSu8 ExpiredAnswerMetric;
 
-enum
-{
-    DNSOverTCP_None = 0,                     // DNS Over TCP not used
-    DNSOverTCP_Truncated = 1,                // DNS Over TCP used because UDP reply was truncated
-    DNSOverTCP_Suspicious = 2,               // DNS Over TCP used because we received a suspicious reply
-    DNSOverTCP_SuspiciousDefense = 3,        // DNS Over TCP used because we were within the timeframe of a previous suspicious response
 
-    DNSOverTCP_EnumCount
-};
-typedef mDNSu8 DNSOverTCPMetric;
+typedef struct mDNS_DNSPushServer DNSPushServer;
+typedef struct mDNS_DNSPushZone   DNSPushZone;
 
-typedef struct
-{
-    domainname *        originalQName;          // Name of original A/AAAA record if this question is for a CNAME record.
-    mDNSu32             querySendCount;         // Number of queries that have been sent to DNS servers so far.
-    mDNSs32             firstQueryTime;         // The time when the first query was sent to a DNS server.
-    mDNSBool            answered;               // Has this question been answered?
-    ExpiredAnswerMetric expiredAnswerState;     // Expired answer state (see ExpiredAnswerMetric above)
-    DNSOverTCPMetric    dnsOverTCPState;        // DNS Over TCP state (see DNSOverTCPMetric above)
+MDNS_CLOSED_ENUM(mDNSExpiredRecordPolicy, mDNSu8,
+    mDNSExpiredRecordPolicy_DoNotUse    = 0,    // Don't use expired cache records at all. This is the default policy.
+    mDNSExpiredRecordPolicy_UseCached   = 1,    // Use expired cache records and immortalize unexpired answers. [1,2]
+    mDNSExpiredRecordPolicy_Immortalize = 2     // Don't use expired records, but immortalize unexpired answers. [1,2]
+);
+// Notes:
+// 1. Policy only applies to non-mDNS DNSQuestions.
+// 2. A DNSQuestion that uses the mDNSExpiredRecordPolicy_UseCached policy will be downgraded to the
+//    mDNSExpiredRecordPolicy_Immortalize policy after it has been determined that there are no expired cache records
+//    that can be used as answers for the DNSQuestion. The mDNSQuestionEvent_NoMoreExpiredRecords event will be
+//    delivered via the DNSQuestion's event handler after the determination, right before the policy downgrade.
 
-}   uDNSMetrics;
-#endif
+MDNS_CLOSED_ENUM(mDNSQuestionEvent, mDNSu8,
+    mDNSQuestionEvent_NoMoreExpiredRecords = 1  // No more expired cache records will be provided. [1]
+);
+// Notes:
+// 1. This event is only relevant for non-mDNS DNSQuestions that use the mDNSExpiredRecordPolicy_UseCached policy. It
+//    signals that no more expired cache records will be provided to a DNSQuestion's owner.
 
-#if MDNSRESPONDER_SUPPORTS(APPLE, METRICS)
-extern mDNSu32 curr_num_regservices; // tracks the current number of services registered
-extern mDNSu32 max_num_regservices;  // tracks the max number of simultaneous services registered by the device
-#endif
-
-#if MDNSRESPONDER_SUPPORTS(APPLE, DNS64)
-#include "DNS64State.h"
-#endif
-
-typedef struct mDNS_DNSPushNotificationServer DNSPushNotificationServer;
-typedef struct mDNS_DNSPushNotificationZone   DNSPushNotificationZone;
+typedef void (*mDNSQuestionEventHandler)(DNSQuestion *question, mDNSQuestionEvent event);
 
 struct DNSQuestion_struct
 {
-    // Internal state fields. These are used internally by mDNSCore; the client layer needn't be concerned with them.
     DNSQuestion          *next;
+    mDNSInterfaceID FlappingInterface1;     // Set when an interface goes away, to flag if remove events are delivered for this Q
+    mDNSInterfaceID FlappingInterface2;     // Set when an interface goes away, to flag if remove events are delivered for this Q
+    DomainAuthInfo       *AuthInfo;         // Non-NULL if query is currently being done using Private DNS
+    DNSQuestion          *DuplicateOf;
+    DNSQuestion          *NextInDQList;
+    DupSuppressState     *DupSuppress;
+    mDNSInterfaceID SendQNow;               // The interface this query is being sent on right now
+    UDPSocket            *LocalSocket;
+    DNSServer            *qDNSServer;       // Caching server for this query (in the absence of an SRV saying otherwise)
+    ZoneData             *nta;              // Used for getting zone data for private or LLQ query
+    struct tcpInfo_t *tcp;
+#if MDNSRESPONDER_SUPPORTS(COMMON, DNS_PUSH)
+    // DNS Push fields. These fields are only meaningful when LongLived flag is set.
+    DNSPushZone   *dnsPushZone;             // The DNS push zone where the current question is if the
+                                            // kDNSServiceFlagsLongLivedQuery flag is set.
+    DNSPushServer *dnsPushServer;           // The DNS push server that is responsible for answering the current
+                                            // question if the kDNSServiceFlagsLongLivedQuery flag is set.
+#endif
+    mDNSInterfaceID InterfaceID;            // Non-zero if you want to issue queries only on a single specific IP interface
+    mDNSQuestionCallback *QuestionCallback;
+    mDNSQuestionResetHandler ResetHandler;
+    mDNSQuestionEventHandler EventHandler;
+    void                 *QuestionContext;
     mDNSu32 qnamehash;
     mDNSs32 DelayAnswering;                 // Set if we want to defer answering this question until the cache settles
     mDNSs32 LastQTime;                      // Last scheduled transmission of this Q on *all* applicable interfaces
@@ -1844,90 +1856,47 @@ struct DNSQuestion_struct
     mDNSs32 LastAnswerPktNum;               // The sequence number of the last response packet containing an answer to this Q
     mDNSu32 RecentAnswerPkts;               // Number of answers since the last time we sent this query
     mDNSu32 CurrentAnswers;                 // Number of records currently in the cache that answer this question
-    mDNSu32 BrowseThreshold;                // If we have received at least this number of answers,
-                                            // set the next question interval to MaxQuestionInterval
     mDNSu32 LargeAnswers;                   // Number of answers with rdata > 1024 bytes
     mDNSu32 UniqueAnswers;                  // Number of answers received with kDNSClass_UniqueRRSet bit set
-    mDNSInterfaceID FlappingInterface1;     // Set when an interface goes away, to flag if remove events are delivered for this Q
-    mDNSInterfaceID FlappingInterface2;     // Set when an interface goes away, to flag if remove events are delivered for this Q
-    DomainAuthInfo       *AuthInfo;         // Non-NULL if query is currently being done using Private DNS
-    DNSQuestion          *DuplicateOf;
-    DNSQuestion          *NextInDQList;
-    DupSuppressInfo DupSuppress[DupSuppressInfoSize];
-    mDNSInterfaceID SendQNow;               // The interface this query is being sent on right now
-    mDNSBool SendOnAll;                     // Set if we're sending this question on all active interfaces
-    mDNSBool CachedAnswerNeedsUpdate;       // See SendQueries().  Set if we're sending this question 
-                                            // because a cached answer needs to be refreshed.
-    mDNSu32 RequestUnicast;                 // Non-zero if we want to send query with kDNSQClass_UnicastResponse bit set
+    mDNSs32 StopTime;                       // Time this question should be stopped by giving them a negative answer
+    mDNSs32 pid;                            // Process ID of the client that is requesting the question
+    mDNSu32 euid;                           // Effective User Id of the client that is requesting the question
+    mDNSu32 request_id;                     // The ID of request that generates the current question
     mDNSs32 LastQTxTime;                    // Last time this Q was sent on one (but not necessarily all) interfaces
-    mDNSu32 CNAMEReferrals;                 // Count of how many CNAME redirections we've done
+    mDNSu32 ReqLease;                       // LLQ: seconds (relative)
+    mDNSs32 expire;                         // LLQ: ticks (absolute)
+    mDNSs32 ServiceID;                      // Service identifier to match against the DNS server
+    mDNSAddr servAddr;                      // Address and port learned from _dns-llq, _dns-llq-tls or _dns-query-tls SRV query
+    mDNSu32  flags;                         // flags from original DNSService*() API request.
+    mDNSOpaque64 id;
+    mDNSOpaque128 validDNSServers;          // Valid DNSServers for this question
+    mDNSIPPort servPort;
+    mDNSIPPort tcpSrcPort;                  // Local Port TCP packet received on;need this as tcp struct is disposed
+                                            // by tcpCallback before calling into mDNSCoreReceive
+    mDNSOpaque16 TargetQID;                 // DNS or mDNS message ID.
+    mDNSu16 qtype;
+    mDNSu16 qclass;
+    mDNSOpaque16 responseFlags;             // Temporary place holder for the error we get back from the DNS server
+                                            // till we populate in the cache
+    mDNSs16 ntries;                         // for UDP: the number of packets sent for this LLQ state
+                                            // for TCP: there is some ambiguity in the use of this variable, but in general, it is
+                                            //          the number of TCP/TLS connection attempts for this LLQ state, or
+                                            //          the number of packets sent for this TCP/TLS connection
+    mDNSu16 noServerResponse;               // At least one server did not respond.
+    LLQ_State state;
+    mDNSu8 BrowseThreshold;                 // If we have received at least this number of answers,
+                                            // set the next question interval to MaxQuestionInterval
+    mDNSu8 RequestUnicast;                  // Non-zero if we want to send query with kDNSQClass_UnicastResponse bit set
+    mDNSu8 CNAMEReferrals;                  // Count of how many CNAME redirections we've done
     mDNSBool Suppressed;                    // This query should be suppressed, i.e., not sent on the wire.
     mDNSu8 LOAddressAnswers;                // Number of answers from the local only auth records that are
                                             // answering A, AAAA, CNAME, or PTR (/etc/hosts)
     mDNSu8 WakeOnResolveCount;              // Number of wakes that should be sent on resolve
     mDNSBool InitialCacheMiss;              // True after the question cannot be answered from the cache
-    mDNSs32 StopTime;                       // Time this question should be stopped by giving them a negative answer
-
-    // Wide Area fields. These are used internally by the uDNS core (Unicast)
-    UDPSocket            *LocalSocket;
-
-    // |-> DNS Configuration related fields used in uDNS (Subset of Wide Area/Unicast fields)
-#if MDNSRESPONDER_SUPPORTS(APPLE, QUERIER)
-    mdns_dns_service_t    dnsservice;       // The current DNS service.
-    mdns_dns_service_id_t lastDNSServiceID; // The ID of the previous DNS service before a CNAME restart.
-    mdns_querier_t        querier;          // The current querier.
-#else
-    DNSServer            *qDNSServer;       // Caching server for this query (in the absence of an SRV saying otherwise)
-    mDNSOpaque128 validDNSServers;          // Valid DNSServers for this question
-    mDNSu16 noServerResponse;               // At least one server did not respond.
-    mDNSBool triedAllServersOnce;           // True if all DNS servers have been tried once.
-    mDNSu8 unansweredQueries;               // The number of unanswered queries to this server
-#endif
-    AllowExpiredState allowExpired;         // Allow expired answers state (see enum AllowExpired_None, etc. above)
-
-    ZoneData             *nta;              // Used for getting zone data for private or LLQ query
-    mDNSAddr servAddr;                      // Address and port learned from _dns-llq, _dns-llq-tls or _dns-query-tls SRV query
-    mDNSIPPort servPort;
-    struct tcpInfo_t *tcp;
-    mDNSIPPort tcpSrcPort;                  // Local Port TCP packet received on;need this as tcp struct is disposed
-                                            // by tcpCallback before calling into mDNSCoreReceive
-    mDNSu8 NoAnswer;                        // Set if we want to suppress answers until tunnel setup has completed
-#if !MDNSRESPONDER_SUPPORTS(APPLE, QUERIER)
-    mDNSBool Restart;                       // This question should be restarted soon.
-#endif
-
-    // LLQ-specific fields. These fields are only meaningful when LongLived flag is set
-    LLQ_State state;
-    mDNSu32 ReqLease;                       // seconds (relative)
-    mDNSs32 expire;                         // ticks (absolute)
-    mDNSs16 ntries;                         // for UDP: the number of packets sent for this LLQ state
-                                            // for TCP: there is some ambiguity in the use of this variable, but in general, it is
-                                            //          the number of TCP/TLS connection attempts for this LLQ state, or
-                                            //          the number of packets sent for this TCP/TLS connection
-
-    // DNS Push Notification fields. These fields are only meaningful when LongLived flag is set
-    DNSPushNotificationServer *dnsPushServer;
-    
-    mDNSOpaque64 id;
-
-    // DNS Proxy fields
-    mDNSOpaque16 responseFlags;             // Temporary place holder for the error we get back from the DNS server
-                                            // till we populate in the cache
-    mDNSBool     BlockedByPolicy;           // True if the question is blocked by policy rule evaluation.
-    mDNSs32      ServiceID;                 // Service identifier to match against the DNS server
-#if MDNSRESPONDER_SUPPORTS(APPLE, QUERIER)
-    mDNSu8       ResolverUUID[UUID_SIZE];   // Resolver UUID to match against the DNS server
-    mdns_dns_service_id_t CustomID;
-#endif
-
-    // Client API fields: The client must set up these fields *before* calling mDNS_StartQuery()
-    mDNSInterfaceID InterfaceID;            // Non-zero if you want to issue queries only on a single specific IP interface
-    mDNSu32  flags;                         // flags from original DNSService*() API request.
-    mDNSOpaque16 TargetQID;                 // DNS or mDNS message ID.
+    mDNSBool SendOnAll;                     // Set if we're sending this question on all active interfaces
+    mDNSBool CachedAnswerNeedsUpdate;       // See SendQueries().  Set if we're sending this question
+                                            // because a cached answer needs to be refreshed.
     domainname qname;
-    domainname firstExpiredQname;           // first expired qname in request chain
-    mDNSu16 qtype;
-    mDNSu16 qclass;
     mDNSBool LongLived;                     // Set by client for calls to mDNS_StartQuery to indicate LLQs to unicast layer.
     mDNSBool ExpectUnique;                  // Set by client if it's expecting unique RR(s) for this question, not shared RRs
     mDNSBool ForceMCast;                    // Set by client to force mDNS query, even for apparently uDNS names
@@ -1939,31 +1908,16 @@ struct DNSQuestion_struct
     mDNSBool UseBackgroundTraffic;          // Set by client to use background traffic class for request
     mDNSBool AppendSearchDomains;           // Search domains can be appended for this query
     mDNSBool ForcePathEval;                 // Perform a path evaluation even if kDNSServiceFlagsPathEvaluationDone is set.
-#if MDNSRESPONDER_SUPPORTS(APPLE, QUERIER)
-    mDNSBool RequireEncryption;             // Set by client to require encrypted queries
-#endif
-#if MDNSRESPONDER_SUPPORTS(APPLE, AUDIT_TOKEN)
-    mDNSBool inAppBrowserRequest;           // Is request associated with an in-app-browser
-    audit_token_t  peerAuditToken;          // audit token of the peer requesting the question
-    audit_token_t  delegateAuditToken;      // audit token of the delegated client the question is for
-#endif
+    mDNSBool IsFailover;                    // True if the client requested to skip resolvers that allow failover.
+    mDNSBool PersistWhenRecordsUnusable;    // Set by client to force CNAME follows while suppressed due to unusable records.
+    mDNSBool ForceCNAMEFollows;             // Follow CNAMEs even if the DNSQuestion is suppressed.
+    mDNSExpiredRecordPolicy ExpRecordPolicy;// The DNSQuestion's policy for expired records.
     mDNSu8 ProxyQuestion;                   // Proxy Question
-    mDNSs32 pid;                            // Process ID of the client that is requesting the question
-    mDNSu8  uuid[UUID_SIZE];                // Unique ID of the client that is requesting the question (valid only if pid is zero)
-    mDNSu32 euid;                           // Effective User Id of the client that is requesting the question
-    mDNSu32 request_id;                     // The ID of request that generates the current question
-    mDNSQuestionCallback *QuestionCallback;
-    mDNSQuestionResetHandler ResetHandler;
-    void                 *QuestionContext;
-#if MDNSRESPONDER_SUPPORTS(APPLE, METRICS)
-    uDNSMetrics metrics;                    // Data used for collecting unicast DNS query metrics.
-#endif
-#if MDNSRESPONDER_SUPPORTS(APPLE, DNS64)
-    DNS64 dns64;                            // DNS64 state for performing IPv6 address synthesis on networks with NAT64.
-#endif
-#if MDNSRESPONDER_SUPPORTS(APPLE, DNSSECv2)
-    dnssec_status_t DNSSECStatus;           // DNSSEC state for fectching DNSSEC records and doing validation
-#endif // MDNSRESPONDER_SUPPORTS(APPLE, DNSSECv2)
+    mDNSBool BlockedByPolicy;               // True if the question is blocked by policy rule evaluation.
+    mDNSu8 uuid[UUID_SIZE];                 // Unique ID of the client that is requesting the question (valid only if pid is zero)
+    mDNSBool triedAllServersOnce;           // True if all DNS servers have been tried once.
+    mDNSu8 unansweredQueries;               // The number of unanswered queries to this server
+    mDNSBool Restart;                       // This question should be restarted soon.
 };
 
 typedef enum { ZoneServiceUpdate, ZoneServiceQuery, ZoneServiceLLQ, ZoneServiceDNSPush } ZoneService;
@@ -1997,29 +1951,6 @@ typedef struct DNameListElem
     domainname name;
 } DNameListElem;
 
-#if APPLE_OSX_mDNSResponder
-// Different states that we go through locating the peer
-#define TC_STATE_AAAA_PEER          0x000000001     /* Peer's BTMM IPv6 address */
-#define TC_STATE_AAAA_PEER_RELAY    0x000000002     /* Peer's IPv6 Relay address */
-#define TC_STATE_SRV_PEER           0x000000003     /* Peer's SRV Record corresponding to IPv4 address */
-#define TC_STATE_ADDR_PEER          0x000000004     /* Peer's IPv4 address */
-
-typedef struct ClientTunnel
-{
-    struct ClientTunnel *next;
-    domainname dstname;
-    mDNSBool MarkedForDeletion;
-    mDNSv6Addr loc_inner;
-    mDNSv4Addr loc_outer;
-    mDNSv6Addr loc_outer6;
-    mDNSv6Addr rmt_inner;
-    mDNSv4Addr rmt_outer;
-    mDNSv6Addr rmt_outer6;
-    mDNSIPPort rmt_outer_port;
-    mDNSu16 tc_state;
-    DNSQuestion q;
-} ClientTunnel;
-#endif
 
 // ***************************************************************************
 #if 0
@@ -2043,23 +1974,23 @@ struct NetworkInterfaceInfo_struct
     // Internal state fields. These are used internally by mDNSCore; the client layer needn't be concerned with them.
     NetworkInterfaceInfo *next;
 
+
     mDNSu8 InterfaceActive;             // Set if interface is sending & receiving packets (see comment above)
     mDNSu8 IPv4Available;               // If InterfaceActive, set if v4 available on this InterfaceID
     mDNSu8 IPv6Available;               // If InterfaceActive, set if v6 available on this InterfaceID
 
+#if MDNSRESPONDER_SUPPORTS(COMMON, SPS_CLIENT)
     DNSQuestion NetWakeBrowse;
     DNSQuestion NetWakeResolve[3];      // For fault-tolerance, we try up to three Sleep Proxies
     mDNSAddr SPSAddr[3];
     mDNSIPPort SPSPort[3];
     mDNSs32 NextSPSAttempt;             // -1 if we're not currently attempting to register with any Sleep Proxy
     mDNSs32 NextSPSAttemptTime;
+#endif
 
     // Standard AuthRecords that every Responder host should have (one per active IP address)
     AuthRecord RR_A;                    // 'A' or 'AAAA' (address) record for our ".local" name
     AuthRecord RR_PTR;                  // PTR (reverse lookup) record
-#if MDNSRESPONDER_SUPPORTS(APPLE, RANDOM_AWDL_HOSTNAME)
-    AuthRecord RR_AddrRand;             // For non-AWDL interfaces, this is the A or AAAA record of the randomized hostname.
-#endif
 
     // Client API fields: The client must set up these fields *before* calling mDNS_RegisterInterface()
     mDNSInterfaceID InterfaceID;        // Identifies physical interface; MUST NOT be 0, -1, or -2
@@ -2076,7 +2007,8 @@ struct NetworkInterfaceInfo_struct
     mDNSBool DirectLink;                // a direct link, indicating we can skip the probe for
                                         // address records
     mDNSBool SupportsUnicastMDNSResponse;  // Indicates that the interface supports unicast responses
-                                        // to Bonjour queries.  Generally true for an interface.  
+                                        // to Bonjour queries.  Generally true for an interface.
+    mDNSBool MustNotPreventSleep;       // Set if this interface must not ever prevent sleep.
 };
 
 #define SLE_DELETE                      0x00000001
@@ -2098,6 +2030,48 @@ typedef struct SearchListElem
     int numCfAnswers;
     ARListElem *AuthRecs;
 } SearchListElem;
+
+typedef enum
+{
+    mDNS_DomainTypeBrowse              = 0,
+    mDNS_DomainTypeBrowseDefault       = 1,
+    mDNS_DomainTypeBrowseAutomatic     = 2,
+    mDNS_DomainTypeRegistration        = 3,
+    mDNS_DomainTypeRegistrationDefault = 4,
+
+    mDNS_DomainTypeMax      = 4,
+    mDNS_DomainTypeMaxCount = 5
+} mDNS_DomainType;
+
+typedef struct EnumeratedDomainList
+{
+    domainname name;
+    struct EnumeratedDomainList *next;
+} EnumeratedDomainList;
+
+typedef enum {
+    DomainEnumerationState_Stopped,         // Domain enumeration is inactive.
+    DomainEnumerationState_Started,         // Domain enumeration is active.
+    DomainEnumerationState_StopInProgress,  // Domain enumeration is active but will become inactive later.
+} DomainEnumerationState;
+
+typedef struct DomainEnumerationWithType DomainEnumerationWithType;
+struct DomainEnumerationWithType
+{
+    EnumeratedDomainList    *domainList;        // Domain discovered through the domain enumeration.
+    DNSQuestion             question;           // The DNS question that is used to do the domain enumeration.
+    DomainEnumerationState  state;              // The state of the domain enumeration operation.
+    mDNSu32                 activeClientCount;  // The number of active clients that need the domain enumeration.
+    mDNSs32                 nextStopTime;       // If the operation state is DomainEnumerationState_StopInProgress, it indicates when the operation will be stopped.
+};
+
+typedef struct DomainEnumerationOp DomainEnumerationOp;
+struct DomainEnumerationOp
+{
+    domainname                  name;                                   // The name of the domain that does domain enumeration.
+    DomainEnumerationWithType   *enumerations[mDNS_DomainTypeMaxCount]; // The specific domain enumeration for different types.
+    DomainEnumerationOp         *next;                                  // The next domain in the list to do enumeration.
+};
 
 // For domain enumeration and automatic browsing
 // This is the user's DNS search list.
@@ -2156,6 +2130,10 @@ extern void LogMDNSStatisticsToFD(int fd, mDNS *const m);
 // various time values to a point well into the future.
 #define FutureTime   0x38000000
 
+// Seven days in seconds, used to limit the time since received in TSR record.
+#define MaxTimeSinceReceived   (7*86400)
+
+
 struct mDNS_struct
 {
     // Internal state fields. These hold the main internal state of mDNSCore;
@@ -2188,7 +2166,8 @@ struct mDNS_struct
     mDNSs32 timenow_last;               // The time the last time we ran
     mDNSs32 NextScheduledEvent;         // Derived from values below
     mDNSs32 ShutdownTime;               // Set when we're shutting down; allows us to skip some unnecessary steps
-    mDNSs32 SuppressSending;            // Don't send local-link mDNS packets during this time
+    mDNSs32 SuppressQueries;            // Don't send local-link mDNS queries during this time
+    mDNSs32 SuppressResponses;          // Don't send local-link mDNS responses during this time
     mDNSs32 NextCacheCheck;             // Next time to refresh cache record before it expires
     mDNSs32 NextScheduledQuery;         // Next time to send query in its exponential backoff sequence
     mDNSs32 NextScheduledProbe;         // Next time to probe for new authoritative record
@@ -2196,10 +2175,6 @@ struct mDNS_struct
     mDNSs32 NextScheduledNATOp;         // Next time to send NAT-traversal packets
     mDNSs32 NextScheduledSPS;           // Next time to purge expiring Sleep Proxy records
     mDNSs32 NextScheduledKA;            // Next time to send Keepalive packets (SPS)
-#if MDNSRESPONDER_SUPPORTS(APPLE, BONJOUR_ON_DEMAND)
-    mDNSs32 NextBonjourDisableTime;     // Next time to leave multicast group if Bonjour on Demand is enabled
-    mDNSu8 BonjourEnabled;              // Non zero if Bonjour is currently enabled by the Bonjour on Demand logic
-#endif
     mDNSs32 RandomQueryDelay;           // For de-synchronization of query packets on the wire
     mDNSu32 RandomReconfirmDelay;       // For de-synchronization of reconfirmation queries on the wire
     mDNSs32 PktNum;                     // Unique sequence number assigned to each received packet
@@ -2208,13 +2183,19 @@ struct mDNS_struct
     mDNSu8 SleepState;                  // Set if we're sleeping
     mDNSu8 SleepSeqNum;                 // "Epoch number" of our current period of wakefulness
     mDNSu8 SystemWakeOnLANEnabled;      // Set if we want to register with a Sleep Proxy before going to sleep
+#if MDNSRESPONDER_SUPPORTS(COMMON, SPS_CLIENT)
     mDNSu8 SentSleepProxyRegistration;  // Set if we registered (or tried to register) with a Sleep Proxy
+#endif
     mDNSu8 SystemSleepOnlyIfWakeOnLAN;  // Set if we may only sleep if we managed to register with a Sleep Proxy
+#if MDNSRESPONDER_SUPPORTS(COMMON, SPS_CLIENT)
     mDNSs32 AnnounceOwner;              // After waking from sleep, include OWNER option in packets until this time
+#endif
     mDNSs32 DelaySleep;                 // To inhibit re-sleeping too quickly right after wake
     mDNSs32 SleepLimit;                 // Time window to allow deregistrations, etc.,
                                         // during which underying platform layer should inhibit system sleep
     mDNSs32 TimeSlept;                  // Time we went to sleep.
+
+
 
     mDNSs32 UnicastPacketsSent;         // Number of unicast packets sent.
     mDNSs32 MulticastPacketsSent;       // Number of multicast packets sent.
@@ -2249,14 +2230,6 @@ struct mDNS_struct
     domainlabel nicelabel;              // Rich text label encoded using canonically precomposed UTF-8
     domainlabel hostlabel;              // Conforms to RFC 1034 "letter-digit-hyphen" ARPANET host name rules
     domainname MulticastHostname;       // Fully Qualified "dot-local" Host Name, e.g. "Foo.local."
-#if MDNSRESPONDER_SUPPORTS(APPLE, RANDOM_AWDL_HOSTNAME)
-    domainname RandomizedHostname;      // Randomized hostname to use for services involving AWDL interfaces. This is to
-                                        // avoid using a hostname derived from the device's name, which may contain the
-                                        // owner's real name, (e.g., "Steve's iPhone" -> "Steves-iPhone.local"), which is a
-                                        // privacy concern.
-    mDNSu32 AutoTargetAWDLIncludedCount;// Number of registered AWDL-included auto-target records.
-    mDNSu32 AutoTargetAWDLOnlyCount;    // Number of registered AWDL-only auto-target records.
-#endif
     UTF8str255 HIHardware;
     UTF8str255 HISoftware;
     AuthRecord DeviceInfo;
@@ -2269,15 +2242,13 @@ struct mDNS_struct
     mDNSs32 ProbeFailTime;
     mDNSu32 NumFailedProbes;
     mDNSs32 SuppressProbes;
-    Platform_t mDNS_plat;               // Why is this here in the “only required for mDNS Responder” section? -- SC
+    mDNSu8 mDNS_plat;               // Why is this here in the “only required for mDNS Responder” section? -- SC
 
     // Unicast-specific data
     mDNSs32 NextuDNSEvent;                  // uDNS next event
     mDNSs32 NextSRVUpdate;                  // Time to perform delayed update
 
-#if !MDNSRESPONDER_SUPPORTS(APPLE, QUERIER)
     DNSServer        *DNSServers;           // list of DNS servers
-#endif
     McastResolver    *McastResolvers;       // list of Mcast Resolvers
 
     mDNSAddr Router;
@@ -2287,7 +2258,11 @@ struct mDNS_struct
     DomainAuthInfo   *AuthInfoList;         // list of domains requiring authentication for updates
 
     DNSQuestion ReverseMap;                 // Reverse-map query to find static hostname for service target
-    DNSQuestion AutomaticBrowseDomainQ;
+
+    DNSQuestion AutomaticBrowseDomainQ_Internal;    // The internal DNS question started to manage all automatic browse domain events from different sources.
+
+    DomainEnumerationOp *domainsToDoEnumeration; // The list of domain(s) that possibly need(s) to do the domain enumeration.
+
     domainname StaticHostname;              // Current answer to reverse-map query
     domainname FQDN;
     HostnameInfo     *Hostnames;            // List of registered hostnames + hostname metadata
@@ -2298,7 +2273,9 @@ struct mDNS_struct
     mDNSu8 SearchDomainsHash[MD5_LEN];
 
     // NAT-Traversal fields
+#if MDNSRESPONDER_SUPPORTS(COMMON, DNS_LLQ)
     NATTraversalInfo LLQNAT;                    // Single shared NAT Traversal to receive inbound LLQ notifications
+#endif
     NATTraversalInfo *NATTraversals;
     NATTraversalInfo *CurrentNATTraversal;
     mDNSs32 retryIntervalGetAddr;               // delta between time sent and retry for NAT-PMP & UPnP/IGD external address request
@@ -2325,9 +2302,9 @@ struct mDNS_struct
     char             *UPnPRouterAddressString;  // holds both the router's address and port
     char             *UPnPSOAPAddressString;    // holds both address and port for SOAP messages
 
-    // DNS Push Notification fields
-    DNSPushNotificationServer *DNSPushServers;  // DNS Push Notification Servers
-    DNSPushNotificationZone   *DNSPushZones;
+    // DNS Push fields
+    DNSPushServer *DNSPushServers;
+    DNSPushZone   *DNSPushZones;
 
     // Sleep Proxy client fields
     AuthRecord *SPSRRSet;                       // To help the client keep track of the records registered with the sleep proxy
@@ -2344,28 +2321,20 @@ struct mDNS_struct
 #ifndef SPC_DISABLED
     ServiceRecordSet SPSRecords;
 #endif
+#if MDNSRESPONDER_SUPPORTS(COMMON, SPS_CLIENT)
     mDNSQuestionCallback *SPSBrowseCallback;    // So the platform layer can do something useful with SPS browse results
+    UDPSocket            *SPClientSocket;       // Socket for sleep proxy client registration requests.
+#endif
     int ProxyRecords;                           // Total number of records we're holding as proxy
     #define           MAX_PROXY_RECORDS 10000   /* DOS protection: 400 machines at 25 records each */
-
-#if MDNSRESPONDER_SUPPORTS(APPLE, WEB_CONTENT_FILTER)
-    WCFConnection    *WCF;
-#endif
-    // DNS Proxy fields
-    mDNSu32 dp_ipintf[MaxIp];                   // input interface index list from the DNS Proxy Client
-    mDNSu32 dp_opintf;                          // output interface index from the DNS Proxy Client
 
     int             notifyToken;
     int             uds_listener_skt;           // Listening socket for incoming UDS clients. This should not be here -- it's private to uds_daemon.c and nothing to do with mDNSCore -- SC
     mDNSu32         AutoTargetServices;         // # of services that have AutoTarget set
 
-#if MDNSRESPONDER_SUPPORTS(APPLE, BONJOUR_ON_DEMAND)
-    // Counters used in Bonjour on Demand logic.
-    mDNSu32         NumAllInterfaceRecords;     // Right now we count *all* multicast records here. Later we may want to change to count interface-specific records separately. (This count includes records on the DuplicateRecords list too.)
-    mDNSu32         NumAllInterfaceQuestions;   // Right now we count *all* multicast questions here. Later we may want to change to count interface-specific questions separately.
-#endif
 
     mDNSStatistics   mDNSStats;
+
 
     // Fixed storage, to avoid creating large objects on the stack
     // The imsg is declared as a union with a pointer type to enforce CPU-appropriate alignment
@@ -2376,13 +2345,17 @@ struct mDNS_struct
 #ifndef MaxMsg
     #define MaxMsg 512
 #endif
+    mDNSu8 RDataBuffer[MaxMsg];             // Temp storage used to construct rrtype + rdata bytes for logging.
     char MsgBuffer[MaxMsg];                 // Temp storage used while building error log messages (keep at end of struct)
 };
 
-#define FORALL_CACHERECORDS(SLOT,CG,CR)                           \
+#define FORALL_CACHEGROUPS(SLOT,CG)                               \
     for ((SLOT) = 0; (SLOT) < CACHE_HASH_SLOTS; (SLOT)++)         \
-        for ((CG)=m->rrcache_hash[(SLOT)]; (CG); (CG)=(CG)->next) \
-            for ((CR) = (CG)->members; (CR); (CR)=(CR)->next)
+        for ((CG)=m->rrcache_hash[(SLOT)]; (CG); (CG)=(CG)->next)
+
+#define FORALL_CACHERECORDS(SLOT,CG,CR)                           \
+    FORALL_CACHEGROUPS(SLOT,CG)                                   \
+        for ((CR) = (CG)->members; (CR); (CR)=(CR)->next)
 
 // ***************************************************************************
 #if 0
@@ -2444,13 +2417,19 @@ extern const mDNSOpaque16 uDNSSecQueryFlags;
 
 extern const mDNSOpaque64 zeroOpaque64;
 extern const mDNSOpaque128 zeroOpaque128;
-    
+
 extern mDNSBool StrictUnicastOrdering;
 
 #define localdomain           (*(const domainname *)"\x5" "local")
 #define DeviceInfoName        (*(const domainname *)"\xC" "_device-info" "\x4" "_tcp")
 #define LocalDeviceInfoName   (*(const domainname *)"\xC" "_device-info" "\x4" "_tcp" "\x5" "local")
 #define SleepProxyServiceType (*(const domainname *)"\xC" "_sleep-proxy" "\x4" "_udp")
+#define localhostdomain       (*(const domainname *)"\x9" "localhost")
+
+#if MDNSRESPONDER_SUPPORTS(COMMON, LOCAL_DNS_RESOLVER_DISCOVERY)
+    // Change `Do53_UNICAST_DISCOVERY_DOMAIN` to a non-root domain to do Do53 service discovery under this domain.
+    #define Do53_UNICAST_DISCOVERY_DOMAIN ((const domainname *) "")
+#endif // MDNSRESPONDER_SUPPORTS(COMMON, LOCAL_DNS_RESOLVER_DISCOVERY)
 
 // ***************************************************************************
 #if 0
@@ -2466,9 +2445,7 @@ extern mDNSBool StrictUnicastOrdering;
 
 // If we're not doing inline functions, then this header needs to have the extern declarations
 #if !defined(mDNSinline)
-#if !MDNSRESPONDER_SUPPORTS(APPLE, QUERIER)
 extern int          CountOfUnicastDNSServers(mDNS *const m);
-#endif
 extern mDNSs32      NonZeroTime(mDNSs32 t);
 extern mDNSu16      mDNSVal16(mDNSOpaque16 x);
 extern mDNSOpaque16 mDNSOpaque16fromIntVal(mDNSu16 v);
@@ -2482,7 +2459,6 @@ extern mDNSOpaque16 mDNSOpaque16fromIntVal(mDNSu16 v);
 
 #ifdef mDNSinline
 
-#if !MDNSRESPONDER_SUPPORTS(APPLE, QUERIER)
 mDNSinline int CountOfUnicastDNSServers(mDNS *const m)
 {
     int count = 0;
@@ -2490,7 +2466,6 @@ mDNSinline int CountOfUnicastDNSServers(mDNS *const m)
     while(ptr) { if(!(ptr->flags & DNSServerFlag_Delete)) count++; ptr = ptr->next; }
     return (count);
 }
-#endif
 
 mDNSinline mDNSs32 NonZeroTime(mDNSs32 t) { if (t) return(t);else return(1);}
 
@@ -2504,8 +2479,13 @@ mDNSinline mDNSOpaque16 mDNSOpaque16fromIntVal(mDNSu16 v)
     return(x);
 }
 
+mDNSinline mDNSu32 mDNSVal32(mDNSOpaque32 x)
+{
+    return((mDNSu32)((((mDNSu32)x.b[0]) << 24) | (((mDNSu32)x.b[1]) << 16) | (((mDNSu32)x.b[2]) << 8) | (mDNSu32)x.b[3]));
+}
+
 #endif
-    
+
 // ***************************************************************************
 #if 0
 #pragma mark -
@@ -2624,7 +2604,8 @@ extern mDNSs32 mDNSPlatformOneSecond;
 // mDNS_Dereg_rapid is used to send one goodbye instead of three, when we want the memory available for reuse sooner
 // mDNS_Dereg_conflict is used to indicate that this record is being forcibly deregistered because of a conflict
 // mDNS_Dereg_repeat is used when cleaning up, for records that may have already been forcibly deregistered
-typedef enum { mDNS_Dereg_normal, mDNS_Dereg_rapid, mDNS_Dereg_conflict, mDNS_Dereg_repeat } mDNS_Dereg_type;
+// mDNS_Dereg_stale is used when the registered record has been superseded by another host
+typedef enum { mDNS_Dereg_normal, mDNS_Dereg_rapid, mDNS_Dereg_conflict, mDNS_Dereg_repeat, mDNS_Dereg_stale } mDNS_Dereg_type;
 
 // mDNS_RegisterService is a single call to register the set of resource records associated with a given named service.
 //
@@ -2674,36 +2655,30 @@ extern mStatus mDNS_StartBrowse(mDNS *const m, DNSQuestion *const question,
 #define        mDNS_StopBrowse mDNS_StopQuery
 
 
-typedef enum
-{
-    mDNS_DomainTypeBrowse              = 0,
-    mDNS_DomainTypeBrowseDefault       = 1,
-    mDNS_DomainTypeBrowseAutomatic     = 2,
-    mDNS_DomainTypeRegistration        = 3,
-    mDNS_DomainTypeRegistrationDefault = 4,
-
-    mDNS_DomainTypeMax = 4
-} mDNS_DomainType;
-
 extern const char *const mDNS_DomainTypeNames[];
 
 extern mStatus mDNS_GetDomains(mDNS *const m, DNSQuestion *const question, mDNS_DomainType DomainType, const domainname *dom,
                                const mDNSInterfaceID InterfaceID, mDNSQuestionCallback *Callback, void *Context);
 #define        mDNS_StopGetDomains mDNS_StopQuery
+#define        mDNS_StopGetDomains_Internal mDNS_StopQuery_internal
 extern mStatus mDNS_AdvertiseDomains(mDNS *const m, AuthRecord *rr, mDNS_DomainType DomainType, const mDNSInterfaceID InterfaceID, char *domname);
 #define        mDNS_StopAdvertiseDomains mDNS_Deregister
+
+// Function that is used to do domain enumeration.
+extern mStatus mDNS_StartDomainEnumeration(mDNS *m, const domainname *domain, mDNS_DomainType type);
+extern mStatus mDNS_StopDomainEnumeration(mDNS *m, const domainname *domain, mDNS_DomainType type);
+extern mStatus mDNS_AddDomainDiscoveredForDomainEnumeration(mDNS *m, const domainname *domain, mDNS_DomainType type,
+                                                            const domainname *domainDiscovered);
+extern mStatus mDNS_RemoveDomainDiscoveredForDomainEnumeration(mDNS *m, const domainname *domain, mDNS_DomainType type,
+                                                               const domainname *domainDiscovered);
+extern void FoundNonLocalOnlyAutomaticBrowseDomain(mDNS *m, DNSQuestion *q, const ResourceRecord *answer, QC_result add_record);
+extern void DeregisterLocalOnlyDomainEnumPTR_Internal(mDNS *m, const domainname *d, int type, mDNSBool lockHeld);
 
 extern mDNSOpaque16 mDNS_NewMessageID(mDNS *const m);
 extern mDNSBool mDNS_AddressIsLocalSubnet(mDNS *const m, const mDNSInterfaceID InterfaceID, const mDNSAddr *addr);
 
-#if !MDNSRESPONDER_SUPPORTS(APPLE, QUERIER)
 extern DNSServer *GetServerForQuestion(mDNS *m, DNSQuestion *question);
-#endif
 extern mDNSu32 SetValidDNSServers(mDNS *m, DNSQuestion *question);
-#if MDNSRESPONDER_SUPPORTS(APPLE, QUERIER)
-extern mDNSBool ShouldSuppressUnicastQuery(const DNSQuestion *q, mdns_dns_service_t dnsservice);
-extern mDNSBool LocalRecordRmvEventsForQuestion(mDNS *m, DNSQuestion *q);
-#endif
 
 // ***************************************************************************
 #if 0
@@ -2731,9 +2706,11 @@ extern mDNSBool LocalRecordRmvEventsForQuestion(mDNS *m, DNSQuestion *q);
 #define SameDomainLabelCS(A,B) ((A)[0] == (B)[0] && mDNSPlatformMemSame((A)+1, (B)+1, (A)[0]))
 extern mDNSBool SameDomainLabel(const mDNSu8 *a, const mDNSu8 *b);
 extern mDNSBool SameDomainName(const domainname *const d1, const domainname *const d2);
+extern mDNSBool SameDomainNameBytes(const mDNSu8 *d1, const mDNSu8 *d2);
 extern mDNSBool SameDomainNameCS(const domainname *const d1, const domainname *const d2);
 typedef mDNSBool DomainNameComparisonFn (const domainname *const d1, const domainname *const d2);
 extern mDNSBool IsLocalDomain(const domainname *d);     // returns true for domains that by default should be looked up using link-local multicast
+extern mDNSBool SameResourceRecordNameClassInterface(const AuthRecord *r1, const AuthRecord *r2);
 
 #define StripFirstLabel(X) ((const domainname *)& (X)->c[(X)->c[0] ? 1 + (X)->c[0] : 0])
 
@@ -2741,12 +2718,16 @@ extern mDNSBool IsLocalDomain(const domainname *d);     // returns true for doma
 #define SecondLabel(X) ((const domainlabel *)StripFirstLabel(X))
 #define ThirdLabel(X)  ((const domainlabel *)StripFirstLabel(StripFirstLabel(X)))
 
+extern mDNSBool IsRootDomain(const domainname *d);
 extern const mDNSu8 *LastLabel(const domainname *d);
 
 // Get total length of domain name, in native DNS format, including terminal root label
 //   (e.g. length of "com." is 5 (length byte, three data bytes, final zero)
 extern mDNSu16  DomainNameLengthLimit(const domainname *const name, const mDNSu8 *limit);
-#define DomainNameLength(name) DomainNameLengthLimit((name), (name)->c + MAX_DOMAIN_NAME)
+#define DomainNameLength(name) DomainNameLengthLimit((name), NULL)
+extern mDNSu16 DomainNameBytesLength(const mDNSu8 *name, const mDNSu8 *limit);
+
+extern mDNSu8 DomainLabelLength(const domainlabel *const label);
 
 // Append functions to append one or more labels to an existing native format domain name:
 //   AppendLiteralLabelString adds a single label from a literal C string, with no escape character interpretation.
@@ -2922,12 +2903,10 @@ extern void RecreateNATMappings(mDNS *const m, const mDNSu32 waitTicks);
 extern void mDNS_AddDynDNSHostName(mDNS *m, const domainname *fqdn, mDNSRecordCallback *StatusCallback, const void *StatusContext);
 extern void mDNS_RemoveDynDNSHostName(mDNS *m, const domainname *fqdn);
 extern void mDNS_SetPrimaryInterfaceInfo(mDNS *m, const mDNSAddr *v4addr,  const mDNSAddr *v6addr, const mDNSAddr *router);
-#if !MDNSRESPONDER_SUPPORTS(APPLE, QUERIER)
 extern DNSServer *mDNS_AddDNSServer(mDNS *const m, const domainname *d, const mDNSInterfaceID interface, mDNSs32 serviceID, const mDNSAddr *addr,
                                     const mDNSIPPort port, ScopeType scopeType, mDNSu32 timeout, mDNSBool cellIntf, mDNSBool isExpensive, mDNSBool isConstrained, mDNSBool isCLAT46,
                                     mDNSu32 resGroupID, mDNSBool reqA, mDNSBool reqAAAA, mDNSBool reqDO);
 extern void PenalizeDNSServer(mDNS *const m, DNSQuestion *q, mDNSOpaque16 responseFlags);
-#endif
 extern void mDNS_AddSearchDomain(const domainname *const domain, mDNSInterfaceID InterfaceID);
 
 extern McastResolver *mDNS_AddMcastResolver(mDNS *const m, const domainname *d, const mDNSInterfaceID interface, mDNSu32 timeout);
@@ -2947,18 +2926,34 @@ extern mDNSs32 DNSDigest_ConstructHMACKeyfromBase64(DomainAuthInfo *info, const 
 // the new end pointer on success, and NULL on failure.
 extern void DNSDigest_SignMessage(DNSMessage *msg, mDNSu8 **end, DomainAuthInfo *info, mDNSu16 tcode);
 
-#define SwapDNSHeaderBytes(M) do { \
-    (M)->h.numQuestions   = (mDNSu16)((mDNSu8 *)&(M)->h.numQuestions  )[0] << 8 | ((mDNSu8 *)&(M)->h.numQuestions  )[1]; \
-    (M)->h.numAnswers     = (mDNSu16)((mDNSu8 *)&(M)->h.numAnswers    )[0] << 8 | ((mDNSu8 *)&(M)->h.numAnswers    )[1]; \
-    (M)->h.numAuthorities = (mDNSu16)((mDNSu8 *)&(M)->h.numAuthorities)[0] << 8 | ((mDNSu8 *)&(M)->h.numAuthorities)[1]; \
-    (M)->h.numAdditionals = (mDNSu16)((mDNSu8 *)&(M)->h.numAdditionals)[0] << 8 | ((mDNSu8 *)&(M)->h.numAdditionals)[1]; \
-} while (0)
+static inline void SwapDNSHeaderBytesWithHeader(DNSMessageHeader *const hdr)
+{
+    const mDNSu8 *const questions   = ((const mDNSu8 *)&hdr->numQuestions);
+    const mDNSu8 *const answers     = ((const mDNSu8 *)&hdr->numAnswers);
+    const mDNSu8 *const authorities = ((const mDNSu8 *)&hdr->numAuthorities);
+    const mDNSu8 *const additionals = ((const mDNSu8 *)&hdr->numAdditionals);
+
+    hdr->numQuestions   = (mDNSu16) ((mDNSu16)questions[0]    << 8 | questions[1]);
+    hdr->numAnswers     = (mDNSu16) ((mDNSu16)answers[0]      << 8 | answers[1]);
+    hdr->numAuthorities = (mDNSu16) ((mDNSu16)authorities[0]  << 8 | authorities[1]);
+    hdr->numAdditionals = (mDNSu16) ((mDNSu16)additionals[0]  << 8 | additionals[1]);
+}
+
+static inline void SwapDNSHeaderBytes(DNSMessage *const msg)
+{
+    SwapDNSHeaderBytesWithHeader(&msg->h);
+}
 
 // verify a DNS message.  The message must be complete, with all values in network byte order.  end points to the
 // end of the record.  tsig is a pointer to the resource record that contains the TSIG OPT record.  info is
 // the matching key to use for verifying the message.  This function expects that the additionals member
 // of the DNS message header has already had one subtracted from it.
-extern mDNSBool DNSDigest_VerifyMessage(DNSMessage *msg, mDNSu8 *end, LargeCacheRecord *tsig, DomainAuthInfo *info, mDNSu16 *rcode, mDNSu16 *tcode);
+extern mDNSBool DNSDigest_VerifyMessage(const DNSMessage *msg, const mDNSu8 *end, const LargeCacheRecord *tsig,
+    const DomainAuthInfo *info, mDNSu16 *rcode, mDNSu16 *tcode);
+
+#if defined(DEBUG) && DEBUG
+extern void DNSDigest_VerifyMessage_Verify(DNSMessage *msg, const mDNSu8 *end, const DomainAuthInfo *authInfo);
+#endif
 
 // ***************************************************************************
 #if 0
@@ -3015,13 +3010,14 @@ extern mStatus  mDNSPlatformSendUDP(const mDNS *const m, const void *const msg, 
 extern void     mDNSPlatformLock        (const mDNS *const m);
 extern void     mDNSPlatformUnlock      (const mDNS *const m);
 
-extern mDNSu32  mDNSPlatformStrLCopy    (      void *dst, const void *src, mDNSu32 len);
+extern void     mDNSPlatformStrLCopy    (      void *dst, const void *src, mDNSu32 len);
 extern mDNSu32  mDNSPlatformStrLen      (                 const void *src);
 extern void     mDNSPlatformMemCopy     (      void *dst, const void *src, mDNSu32 len);
 extern mDNSBool mDNSPlatformMemSame     (const void *dst, const void *src, mDNSu32 len);
 extern int      mDNSPlatformMemCmp      (const void *dst, const void *src, mDNSu32 len);
 extern void     mDNSPlatformMemZero     (      void *dst,                  mDNSu32 len);
 extern void mDNSPlatformQsort       (void *base, int nel, int width, int (*compar)(const void *, const void *));
+
 #if MDNS_MALLOC_DEBUGGING
 #define         mDNSPlatformMemAllocate(X)      mallocL(# X, X)
 #define         mDNSPlatformMemAllocateClear(X)	callocL(# X, X)
@@ -3035,6 +3031,16 @@ extern void *   mDNSPlatformMemAllocateClear(mDNSu32 len);
 extern void     mDNSPlatformMemFree(void *mem);
 #endif // MDNS_MALLOC_DEBUGGING
 
+#define mDNSPlatformMemForget(PTR)          \
+    do                                      \
+    {                                       \
+        if (*(PTR))                         \
+        {                                   \
+            mDNSPlatformMemFree(*(PTR));    \
+            *(PTR) = NULL;                  \
+        }                                   \
+    } while(0)
+
 // If the platform doesn't have a strong PRNG, we define a naive multiply-and-add based on a seed
 // from the platform layer.  Long-term, we should embed an arc4 implementation, but the strength
 // will still depend on the randomness of the seed.
@@ -3047,9 +3053,36 @@ extern mDNSu32  mDNSPlatformRandomNumber(void);
 extern mDNSu32  mDNSPlatformRandomSeed  (void);
 #endif // _PLATFORM_HAS_STRONG_PRNG_
 
-extern mStatus  mDNSPlatformTimeInit    (void);
-extern mDNSs32  mDNSPlatformRawTime     (void);
-extern mDNSs32  mDNSPlatformUTC         (void);
+extern mStatus  mDNSPlatformTimeInit              (void);
+extern mDNSs32  mDNSPlatformRawTime               (void);
+extern mDNSs32  mDNSPlatformUTC                   (void);
+extern mDNSs32  mDNSPlatformContinuousTimeSeconds (void);
+
+// strlen("1900-01-01 00:00:00.000000-0000" + "\0") == 32;
+// bufferLen must be greater than MIN_TIMESTAMP_STRING_LENGTH to avoid the string truncation.
+#define MIN_TIMESTAMP_STRING_LENGTH 32
+extern void getLocalTimestampFromPlatformTime(mDNSs32 platformTimeNow, mDNSs32 platformTime,
+                                              char *outBuffer, mDNSu32 bufferLen);
+extern void getLocalTimestampNow(char *outBuffer, mDNSu32 bufferLen);
+
+/*!
+ *  @brief
+ *      Convert the Platform time in ticks to millisecond.
+ *
+ *  @param ticks
+ *      The time interval calculated by subtracting one absolute platform time from another.
+ *
+ *  @result
+ *      The time interval in millisecond.
+ *
+ *  @discussion
+ *      if the number of milliseconds represented by `ticks` is greater than `UINT_MAX`,
+ *      `UINT_MAX` will be returned.
+ *
+ *      Calling this function with absolute platform time is undefined.
+ */
+extern mDNSu32 getMillisecondsFromTicks(mDNSs32 ticks);
+
 #define mDNS_TimeNow_NoLock(m) (mDNSPlatformRawTime() + (m)->timenow_adjust)
 
 #if MDNS_DEBUGMSGS
@@ -3083,7 +3116,8 @@ extern mDNSu32 mDNSPlatformInterfaceIndexfromInterfaceID(mDNS *const m, mDNSInte
 typedef enum
 {
     kTCPSocketFlags_Zero   = 0,
-    kTCPSocketFlags_UseTLS = (1 << 0)
+    kTCPSocketFlags_UseTLS = (1 << 0),
+	kTCPSocketFlags_TLSValidationNotRequired = (1 << 1)
 } TCPSocketFlags;
 
 typedef void (*TCPConnectionCallback)(TCPSocket *sock, void *context, mDNSBool ConnectionEstablished, mStatus err);
@@ -3135,12 +3169,9 @@ extern void       mDNSPlatformPreventSleep(mDNSu32 timeout, const char *reason);
 extern void       mDNSPlatformSendWakeupPacket(mDNSInterfaceID InterfaceID, char *EthAddr, char *IPAddr, int iteration);
 
 extern mDNSBool   mDNSPlatformInterfaceIsD2D(mDNSInterfaceID InterfaceID);
-#if MDNSRESPONDER_SUPPORTS(APPLE, RANDOM_AWDL_HOSTNAME)
-extern mDNSBool   mDNSPlatformInterfaceIsAWDL(mDNSInterfaceID interfaceID);
-#endif
 extern mDNSBool   mDNSPlatformValidRecordForQuestion(const ResourceRecord *const rr, const DNSQuestion *const q);
 extern mDNSBool   mDNSPlatformValidRecordForInterface(const AuthRecord *rr, mDNSInterfaceID InterfaceID);
-extern mDNSBool   mDNSPlatformValidQuestionForInterface(DNSQuestion *q, const NetworkInterfaceInfo *intf);
+extern mDNSBool   mDNSPlatformValidQuestionForInterface(const DNSQuestion *q, const NetworkInterfaceInfo *intf);
 
 extern void mDNSPlatformFormatTime(unsigned long t, mDNSu8 *buf, int bufsize);
 
@@ -3200,7 +3231,6 @@ typedef enum
 {
     FastActivation,     // For p2p* and DirectLink type interfaces
     NormalActivation,   // For standard interface timing
-    SlowActivation      // For flapping interfaces
 } InterfaceActivationSpeed;
 
 extern mStatus  mDNS_RegisterInterface  (mDNS *const m, NetworkInterfaceInfo *set, InterfaceActivationSpeed probeDelay);
@@ -3208,14 +3238,12 @@ extern void     mDNS_DeregisterInterface(mDNS *const m, NetworkInterfaceInfo *se
 extern void     mDNSCoreInitComplete(mDNS *const m, mStatus result);
 extern void     mDNSCoreReceive(mDNS *const m, DNSMessage *const msg, const mDNSu8 *const end,
                                 const mDNSAddr *const srcaddr, const mDNSIPPort srcport,
-                                const mDNSAddr *dstaddr, const mDNSIPPort dstport, const mDNSInterfaceID InterfaceID);
-#if MDNSRESPONDER_SUPPORTS(APPLE, QUERIER)
-extern void     mDNSCoreReceiveForQuerier(mDNS *m, DNSMessage *msg, const mDNSu8 *end, mdns_querier_t querier, mdns_dns_service_t service);
-#endif
+                                const mDNSAddr *dstaddr, const mDNSIPPort dstport, const mDNSInterfaceID InterfaceID, mDNSs32 timestamp);
 extern CacheRecord *mDNSCheckCacheFlushRecords(mDNS *m, CacheRecord *CacheFlushRecords, mDNSBool id_is_zero, int numAnswers,
 											   DNSQuestion *unicastQuestion, CacheRecord *NSECCachePtr, CacheRecord *NSECRecords,
 											   mDNSu8 rcode);
-extern void     mDNSCoreRestartQueries(mDNS *const m);
+extern void     mDNSCoreRestartQueries(mDNS *const m
+                                       );
 extern void     mDNSCoreRestartQuestion(mDNS *const m, DNSQuestion *q);
 extern void     mDNSCoreRestartRegistration(mDNS *const m, AuthRecord  *rr, int announceCount);
 typedef void (*FlushCache)(mDNS *const m);
@@ -3242,26 +3270,38 @@ extern void     mDNSCoreReceiveRawPacket  (mDNS *const m, const mDNSu8 *const p,
 
 extern mDNSBool mDNSAddrIsDNSMulticast(const mDNSAddr *ip);
 
+typedef mDNSu32 CreateNewCacheEntryFlags;
+#define kCreateNewCacheEntryFlagsNone 0
+#if MDNSRESPONDER_SUPPORTS(COMMON, DNS_PUSH) || 0
+#define kCreateNewCacheEntryFlagsDNSPushSubscribed (1U << 0)
+#endif
+extern CacheRecord *CreateNewCacheEntryEx(mDNS *m, mDNSu32 slot, CacheGroup *cg, mDNSs32 delay, mDNSBool add,
+                                          const mDNSAddr *sourceAddress, CreateNewCacheEntryFlags flags);
 extern CacheRecord *CreateNewCacheEntry(mDNS *const m, const mDNSu32 slot, CacheGroup *cg, mDNSs32 delay, mDNSBool Add, const mDNSAddr *sourceAddress);
 extern CacheGroup *CacheGroupForName(const mDNS *const m, const mDNSu32 namehash, const domainname *const name);
 extern void ReleaseCacheRecord(mDNS *const m, CacheRecord *r);
 extern void ScheduleNextCacheCheckTime(mDNS *const m, const mDNSu32 slot, const mDNSs32 event);
 extern void SetNextCacheCheckTimeForRecord(mDNS *const m, CacheRecord *const rr);
+extern void RefreshCacheRecord(mDNS *const m, CacheRecord *rr, mDNSu32 ttl);
 extern void GrantCacheExtensions(mDNS *const m, DNSQuestion *q, mDNSu32 lease);
-extern void MakeNegativeCacheRecord(mDNS *const m, CacheRecord *const cr, const domainname *const name,
-    const mDNSu32 namehash, const mDNSu16 rrtype, const mDNSu16 rrclass, mDNSu32 ttl_seconds, mDNSInterfaceID InterfaceID,
-#if MDNSRESPONDER_SUPPORTS(APPLE, QUERIER)
-    mdns_dns_service_t service);
-#else
-    DNSServer *dnsserver);
-#endif
+extern void MakeNegativeCacheRecordForQuestion(mDNS *m, CacheRecord *cr, const DNSQuestion *q, mDNSu32 ttl,
+    mDNSInterfaceID InterfaceID, mDNSOpaque16 responseFlags);
 extern void CompleteDeregistration(mDNS *const m, AuthRecord *rr);
 extern void AnswerCurrentQuestionWithResourceRecord(mDNS *const m, CacheRecord *const rr, const QC_result AddRecord);
 extern void AnswerQuestionByFollowingCNAME(mDNS *const m, DNSQuestion *q, ResourceRecord *rr);
+extern NetworkInterfaceInfo *FirstInterfaceForID(mDNS *const m, const mDNSInterfaceID InterfaceID);
+extern NetworkInterfaceInfo *FirstIPv4LLInterfaceForID(mDNS *const m, const mDNSInterfaceID InterfaceID);
 extern char *InterfaceNameForID(mDNS *const m, const mDNSInterfaceID InterfaceID);
-#if !MDNSRESPONDER_SUPPORTS(APPLE, QUERIER)
+extern const char *InterfaceNameForIDOrEmptyString(mDNSInterfaceID InterfaceID);
+extern void CacheRecordSetResponseFlags(CacheRecord *const cr, const mDNSOpaque16 responseFlags);
+extern void mDNSCoreResetRecord(mDNS *const m);
+extern mDNSBool getValidContinuousTSRTime(mDNSs32 *timestampContinuous, mDNSu32 tsrTimestamp, mDNSs32 receivedTimestamp);
+extern AuthRecord *mDNSGetTSRForAuthRecord(mDNS *m, const AuthRecord *rr);
+extern AuthRecord *mDNSGetTSRForAuthRecordNamed(mDNS *const m, const domainname *const name, const mDNSu32 namehash);
+extern CacheRecord *mDNSGetTSRForCacheGroup(const CacheGroup *const cg);
+typedef enum { eTSRCheckLose = -1, eTSRCheckNoKeyMatch = 0, eTSRCheckKeyMatch, eTSRCheckWin } eTSRCheckResult;
+extern eTSRCheckResult CheckTSRForResourceRecord(const TSROptData *curTSROpt, const ResourceRecord *ourTSRRec);
 extern void DNSServerChangeForQuestion(mDNS *const m, DNSQuestion *q, DNSServer *newServer);
-#endif
 extern void ActivateUnicastRegistration(mDNS *const m, AuthRecord *const rr);
 extern void CheckSuppressUnusableQuestions(mDNS *const m);
 extern void RetrySearchDomainQuestions(mDNS *const m);
@@ -3278,12 +3318,6 @@ extern AuthGroup *AuthGroupForRecord(AuthHash *r, const ResourceRecord *const rr
 extern AuthGroup *InsertAuthRecord(mDNS *const m, AuthHash *r, AuthRecord *rr);
 extern AuthGroup *RemoveAuthRecord(mDNS *const m, AuthHash *r, AuthRecord *rr);
 
-#if APPLE_OSX_mDNSResponder
-// For now this LocalSleepProxy stuff is specific to Mac OS X.
-// In the future, if there's demand, we may see if we can abstract it out cleanly into the platform layer
-extern mStatus ActivateLocalProxy(NetworkInterfaceInfo *const intf, mDNSBool offloadKeepAlivesOnly, mDNSBool *keepaliveOnly);
-extern mDNSBool SupportsInNICProxy(NetworkInterfaceInfo *const intf);
-#endif
 
 typedef void ProxyCallback (void *socket, DNSMessage *const msg, const mDNSu8 *const end, const mDNSAddr *const srcaddr,
     const mDNSIPPort srcport, const mDNSAddr *dstaddr, const mDNSIPPort dstport, const mDNSInterfaceID InterfaceID, void *context);
@@ -3292,20 +3326,11 @@ extern void mDNSPlatformCloseDNSProxySkts(mDNS *const m);
 extern void mDNSPlatformDisposeProxyContext(void *context);
 extern mDNSu8 *DNSProxySetAttributes(DNSQuestion *q, DNSMessageHeader *h, DNSMessage *msg, mDNSu8 *start, mDNSu8 *limit);
 
-#if APPLE_OSX_mDNSResponder
-extern void mDNSPlatformGetDNSRoutePolicy(DNSQuestion *q);
-#endif
 extern void mDNSPlatformSetSocktOpt(void *sock, mDNSTransport_Type transType, mDNSAddr_Type addrType, const DNSQuestion *q);
 extern mDNSs32 mDNSPlatformGetPID(void);
 extern mDNSBool mDNSValidKeepAliveRecord(AuthRecord *rr);
 extern mDNSBool CacheRecordRmvEventsForQuestion(mDNS *const m, DNSQuestion *q);
-#if MDNSRESPONDER_SUPPORTS(APPLE, RANDOM_AWDL_HOSTNAME)
-extern void GetRandomUUIDLabel(domainlabel *label);
-extern void GetRandomUUIDLocalHostname(domainname *hostname);
-#endif
-#if MDNSRESPONDER_SUPPORTS(APPLE, METRICS)
-extern void uDNSMetricsClear(uDNSMetrics *metrics);
-#endif
+
 
 // ***************************************************************************
 #if 0
@@ -3448,7 +3473,9 @@ extern void mDNSCoreBeSleepProxyServer_internal(mDNS *const m, mDNSu8 sps, mDNSu
 #define mDNSCoreBeSleepProxyServer(M,S,P,MP,TP,F)                       \
     do { mDNS_Lock(m); mDNSCoreBeSleepProxyServer_internal((M),(S),(P),(MP),(TP),(F)); mDNS_Unlock(m); } while(0)
 
+#if MDNSRESPONDER_SUPPORTS(COMMON, SPS_CLIENT)
 extern void FindSPSInCache(mDNS *const m, const DNSQuestion *const q, const CacheRecord *sps[3]);
+#endif
 #define PrototypeSPSName(X) ((X)[0] >= 11 && (X)[3] == '-' && (X)[ 4] == '9' && (X)[ 5] == '9' && \
                              (X)[6] == '-' && (X)[ 7] == '9' && (X)[ 8] == '9' && \
                              (X)[9] == '-' && (X)[10] == '9' && (X)[11] == '9'    )
@@ -3522,30 +3549,20 @@ struct CompileTimeAssertionChecks_mDNS
     // other overly-large structures instead of having a pointer to them, can inadvertently
     // cause structure sizes (and therefore memory usage) to balloon unreasonably.
     char sizecheck_RDataBody           [(sizeof(RDataBody)            ==   264) ? 1 : -1];
-    char sizecheck_ResourceRecord      [(sizeof(ResourceRecord)       <=    72) ? 1 : -1];
+    char sizecheck_ResourceRecord      [(sizeof(ResourceRecord)       <=    64) ? 1 : -1];
     char sizecheck_AuthRecord          [(sizeof(AuthRecord)           <=  1176) ? 1 : -1];
-    char sizecheck_CacheRecord         [(sizeof(CacheRecord)          <=   232) ? 1 : -1];
-    char sizecheck_CacheGroup          [(sizeof(CacheGroup)           <=   232) ? 1 : -1];
-    char sizecheck_DNSQuestion         [(sizeof(DNSQuestion)          <=  1216) ? 1 : -1];
-    char sizecheck_ZoneData            [(sizeof(ZoneData)             <=  2048) ? 1 : -1];
+    char sizecheck_CacheRecord         [(sizeof(CacheRecord)          <=   224) ? 1 : -1];
+    char sizecheck_CacheGroup          [(sizeof(CacheGroup)           <=   224) ? 1 : -1];
+    char sizecheck_DNSQuestion         [(sizeof(DNSQuestion)          <=   712) ? 1 : -1];
+    char sizecheck_ZoneData            [(sizeof(ZoneData)             <=  1544) ? 1 : -1];
     char sizecheck_NATTraversalInfo    [(sizeof(NATTraversalInfo)     <=   200) ? 1 : -1];
     char sizecheck_HostnameInfo        [(sizeof(HostnameInfo)         <=  3050) ? 1 : -1];
-#if !MDNSRESPONDER_SUPPORTS(APPLE, QUERIER)
     char sizecheck_DNSServer           [(sizeof(DNSServer)            <=   328) ? 1 : -1];
-#endif
-    char sizecheck_NetworkInterfaceInfo[(sizeof(NetworkInterfaceInfo) <=  9000) ? 1 : -1];
-    char sizecheck_ServiceRecordSet    [(sizeof(ServiceRecordSet)     <=  4760) ? 1 : -1];
+    char sizecheck_NetworkInterfaceInfo[(sizeof(NetworkInterfaceInfo) <=  6576) ? 1 : -1];
+    char sizecheck_ServiceRecordSet    [(sizeof(ServiceRecordSet)     <=  4792) ? 1 : -1];
     char sizecheck_DomainAuthInfo      [(sizeof(DomainAuthInfo)       <=   944) ? 1 : -1];
-#if APPLE_OSX_mDNSResponder
-    char sizecheck_ClientTunnel        [(sizeof(ClientTunnel)         <=  1560) ? 1 : -1];
-#endif
-#if MDNSRESPONDER_SUPPORTS(APPLE, OS_LOG)
-    // structure size is assumed by LogRedact routine.
-    char sizecheck_mDNSAddr            [(sizeof(mDNSAddr)             ==    20) ? 1 : -1];
-    char sizecheck_mDNSv4Addr          [(sizeof(mDNSv4Addr)           ==     4) ? 1 : -1];
-    char sizecheck_mDNSv6Addr          [(sizeof(mDNSv6Addr)           ==    16) ? 1 : -1];
-#endif
 };
+mdns_compile_time_max_size_check(DupSuppressState, 128);
 
 // Routine to initialize device-info TXT record contents
 mDNSu32 initializeDeviceInfoTXT(mDNS *m, mDNSu8 *ptr);

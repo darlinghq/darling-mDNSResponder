@@ -1,6 +1,6 @@
 /* srp-thread.c
  *
- * Copyright (c) 2019 Apple Computer, Inc. All rights reserved.
+ * Copyright (c) 2019-2020 Apple Computer, Inc. All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -43,7 +43,6 @@
 #include "HAPPlatformRandomNumber.h"
 #include "dns-msg.h"
 #include "dns_sd.h"
-#define SRP_CRYPTO_MBEDTLS_INTERNAL 1
 #include "srp-crypto.h"
 
 APP_TIMER_DEF(m_srp_timer);
@@ -288,7 +287,7 @@ srp_set_wakeup(void *host_context, void *context, int milliseconds, srp_wakeup_c
         now = HAPPlatformClockGetCurrent();
         io_context->wakeup_time = now + milliseconds * (HAPTIME_FREQUENCY / 1000);
         io_context->wakeup_callback = callback;
-        INFO("srp_set_wakeup: %llu (%llu + %dms)", io_context->wakeup_time, now, milliseconds);
+        INFO("%llu (%llu + %dms)", io_context->wakeup_time, now, milliseconds);
         compute_wakeup_time(now);
     }
     return err;
@@ -455,6 +454,12 @@ srp_thread_shutdown(otInstance *instance)
         return kDNSServiceErr_Unknown;
     }
     return kDNSServiceErr_NoError;
+}
+
+uint32_t
+srp_timenow(void)
+{
+    return 0;
 }
 
 // Local Variables:

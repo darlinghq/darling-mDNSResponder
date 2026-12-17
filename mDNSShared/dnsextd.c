@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2002-2019 Apple Inc. All rights reserved.
+ * Copyright (c) 2002-2025 Apple Inc. All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -53,6 +53,7 @@ extern int daemon(int, int);
 #include "../mDNSShared/dnssd_ipc.h"
 #include "../mDNSCore/uDNS.h"
 #include "../mDNSShared/DebugServices.h"
+#include "SCCSVersioning.h"
 
 // Compatibility workaround
 #ifndef AF_LOCAL
@@ -1504,7 +1505,6 @@ HandleRequest
     PktMsg buf;
     char addrbuf[32];
     TCPSocket * sock = NULL;
-    mStatus err;
     mDNSu32 lease = 0;
     mDNSBool gotlease;
     if ((request->msg.h.flags.b[0] & kDNSFlag0_QROP_Mask) == kDNSFlag0_OP_Update)
@@ -1562,10 +1562,10 @@ HandleRequest
         int res;
 
         sock = ConnectToServer( self );
-        require_action_quiet( sock, exit, err = mStatus_UnknownErr ; Log( "Discarding request from %s due to connection errors", inet_ntop( AF_INET, &request->src.sin_addr, addrbuf, 32 ) ) );
+        require_action_quiet( sock, exit, Log( "Discarding request from %s due to connection errors", inet_ntop( AF_INET, &request->src.sin_addr, addrbuf, 32 ) ) );
 
         res = SendPacket( sock, request );
-        require_action_quiet( res >= 0, exit, err = mStatus_UnknownErr ; Log( "Couldn't relay message from %s to server.  Discarding.", inet_ntop(AF_INET, &request->src.sin_addr, addrbuf, 32 ) ) );
+        require_action_quiet( res >= 0, exit, Log( "Couldn't relay message from %s to server.  Discarding.", inet_ntop(AF_INET, &request->src.sin_addr, addrbuf, 32 ) ) );
 
         reply = RecvPacket( sock, &buf, &closed );
     }
@@ -1579,7 +1579,7 @@ HandleRequest
     {
         char pingmsg[4];
         mDNSBool ok = SuccessfulUpdateTransaction( request, reply );
-        require_action( ok, exit, err = mStatus_UnknownErr; VLog( "Message from %s not a successful update.", inet_ntop(AF_INET, &request->src.sin_addr, addrbuf, 32 ) ) );
+        require_action( ok, exit, VLog( "Message from %s not a successful update.", inet_ntop(AF_INET, &request->src.sin_addr, addrbuf, 32 ) ) );
 
         UpdateLeaseTable( request, self, lease );
 
@@ -1989,7 +1989,7 @@ mDNSlocal void GenLLQEvents(DaemonInfo *d)
             if (!args) { LogErr("GenLLQEvents", "malloc"); return; }
             args->d = d;
             args->a = a;
-            if (pthread_create(&a->tid, NULL, UpdateAnswerList, args) < 0) { LogErr("GenLLQEvents", "pthread_create"); return; }
+            if (pthread_create(&a->tid, NULL, UpdateAnswerList, args) != 0) { LogErr("GenLLQEvents", "pthread_create"); return; }
             usleep(1);
             a = a->next;
         }
@@ -2526,13 +2526,12 @@ UDPMessageHandler
     UDPContext  *   context = ( UDPContext* ) vptr;
     PktMsg      *   reply   = NULL;
     int res;
-    mStatus err;
 
     // !!!KRS strictly speaking, we shouldn't use TCP for a UDP request because the server
     // may give us a long answer that would require truncation for UDP delivery to client
 
     reply = HandleRequest( context->d, &context->pkt );
-    require_action( reply, exit, err = mStatus_UnknownErr );
+    require_action( reply, exit, );
 
     res = sendto( context->sd, &reply->msg, reply->len, 0, ( struct sockaddr* ) &context->pkt.src, sizeof( context->pkt.src ) );
     require_action_quiet( res == ( int ) reply->len, exit, LogErr( "UDPMessageHandler", "sendto" ) );
@@ -3097,8 +3096,8 @@ void mDNS_ConfigChanged(mDNS *const m)  { ( void ) m; }
 void mDNSCoreMachineSleep(mDNS * const m, mDNSBool wake) { ( void ) m; ( void ) wake; }
 void mDNSCoreReceive(mDNS *const m, DNSMessage *const msg, const mDNSu8 *const end,
                      const mDNSAddr *const srcaddr, const mDNSIPPort srcport,
-                     const mDNSAddr *const dstaddr, const mDNSIPPort dstport, const mDNSInterfaceID iid)
-{ ( void ) m; ( void ) msg; ( void ) end; ( void ) srcaddr; ( void ) srcport; ( void ) dstaddr; ( void ) dstport; ( void ) iid; }
+                     const mDNSAddr *const dstaddr, const mDNSIPPort dstport, const mDNSInterfaceID iid, const mDNSs32 timestamp)
+{ ( void ) m; ( void ) msg; ( void ) end; ( void ) srcaddr; ( void ) srcport; ( void ) dstaddr; ( void ) dstport; ( void ) iid; (void)timestamp; }
 DNSServer *mDNS_AddDNSServer(mDNS *const m, const domainname *d, const mDNSInterfaceID interface, const int serviceID, const mDNSAddr *addr, const mDNSIPPort port, 
                              mDNSu32 scopedType, mDNSu32 timeout, mDNSBool isCell, mDNSBool isExpensive, mDNSBool isConstrained,  mDNSBool isCLAT46, mDNSu32 resGroupID, mDNSBool reqA, mDNSBool reqAAAA, mDNSBool reqDO)
 { ( void ) m; ( void ) d; ( void ) interface; ( void ) serviceID; ( void ) addr; ( void ) port; ( void ) scopedType; ( void ) timeout; (void) isCell; (void) isExpensive; (void) isConstrained; (void) isCLAT46;
@@ -3134,7 +3133,7 @@ mDNS mDNSStorage;
 
 // For convenience when using the "strings" command, this is the last thing in the file
 // The "@(#) " pattern is a special prefix the "what" command looks for
-const char mDNSResponderVersionString_SCCS[] = "@(#) dnsextd " STRINGIFY(mDNSResponderVersion) " (" __DATE__ " " __TIME__ ")";
+const char mDNSResponderVersionString_SCCS[] = MDNSRESPONDER_SCCS_VERSION_STRING(dnsextd);
 
 #if _BUILDING_XCODE_PROJECT_
 // If the process crashes, then this string will be magically included in the automatically-generated crash log

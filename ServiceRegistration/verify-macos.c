@@ -25,25 +25,29 @@
 #include <arpa/inet.h>
 #include <string.h>
 #include <stdlib.h>
-#include <CommonCrypto/CommonDigestSPI.h>
+#include <CommonCrypto/CommonDigest.h>
 #include <AssertMacros.h>
 
 #include "srp.h"
 #define SRP_CRYPTO_MACOS_INTERNAL
 #include "dns-msg.h"
 #include "srp-crypto.h"
+#include "srp-strict.h"
 
 //======================================================================================================================
 
+#if !TARGET_OS_OSX
 static SecKeyRef
 create_public_sec_key(const dns_rr_t *const key_record);
 
 static CFDataRef
 create_data_to_verify(dns_wire_t *const message, const dns_rr_t *const signature);
+#endif // !TARGET_OS_OSX
 
 bool
 srp_sig0_verify(dns_wire_t *message, dns_rr_t *key, dns_rr_t *signature)
 {
+#if !TARGET_OS_OSX
     bool valid = false;
     CFErrorRef cf_error = NULL;
     SecKeyRef public_key = NULL;
@@ -85,7 +89,7 @@ srp_sig0_verify(dns_wire_t *message, dns_rr_t *key, dns_rr_t *signature)
     SecKeyAlgorithm verify_algorithm;
     switch (key->data.key.algorithm) {
         case dnssec_keytype_ecdsa:
-            verify_algorithm = kSecKeyAlgorithmECDSASignatureRFC4754;
+            verify_algorithm = kSecKeyAlgorithmECDSASignatureDigestRFC4754;
             break;
 
         default:
@@ -96,27 +100,30 @@ srp_sig0_verify(dns_wire_t *message, dns_rr_t *key, dns_rr_t *signature)
     // Validate the signature.
     valid = SecKeyVerifySignature(public_key, verify_algorithm, data_to_verify_cfdata, sig_to_match_cfdata, &cf_error);
     if (!valid) {
+        char errbuf[200];
         CFStringRef error_cfstring = CFErrorCopyDescription(cf_error);
-        ERROR("SecKeyVerifySignature failed to validate - Error Description: %@", error_cfstring);
-        CFRelease(error_cfstring);
-        CFRelease(cf_error);
-        cf_error = NULL;
+        CFStringGetCString(error_cfstring, errbuf, sizeof(errbuf), kCFStringEncodingUTF8);
+        ERROR("SecKeyVerifySignature failed to validate - Error Description: %s", errbuf);
+        srp_cf_forget(&error_cfstring);
+        srp_cf_forget(&cf_error);
     }
 
 exit:
-    if (data_to_verify_cfdata != NULL) {
-        CFRelease(data_to_verify_cfdata);
-    }
-    if (sig_to_match_cfdata != NULL) {
-        CFRelease(sig_to_match_cfdata);
-    }
-    if (public_key != NULL) {
-        CFRelease(public_key);
-    }
+    srp_cf_forget(&data_to_verify_cfdata);
+    srp_cf_forget(&sig_to_match_cfdata);
+    srp_cf_forget(&public_key);
 
     return valid;
+#else
+    (void)message;
+    (void)key;
+    (void)signature;
+
+    return true;
+#endif // !TARGET_OS_OSX
 }
 
+#if !TARGET_OS_OSX
 static SecKeyRef
 create_public_sec_key(const dns_rr_t *const key_record)
 {
@@ -147,20 +154,13 @@ create_public_sec_key(const dns_rr_t *const key_record)
                              ERROR("SecKeyCreateWithData failed when creating public key SecKeyRef"));
 
     ecdsa_exit:
-        if (public_key_cfdata != NULL) {
-            CFRelease(public_key_cfdata);
-        }
-        if (public_key_options != NULL) {
-            CFRelease(public_key_options);
-        }
+        srp_cf_forget(&public_key_cfdata);
+        srp_cf_forget(&public_key_options);
     } else {
         key_ref = NULL;
     }
 
-    if (cf_error != NULL) {
-        CFRelease(cf_error);
-        cf_error = NULL;
-    }
+    srp_cf_forget(&cf_error);
     return key_ref;
 }
 
@@ -168,36 +168,31 @@ static CFDataRef
 create_data_to_verify(dns_wire_t *const message, const dns_rr_t *const signature)
 {
     bool encounter_error;
-    CCDigestAlgorithm cc_digest_algorithm;
     CFDataRef data_to_verify_cfdata = NULL;
     uint8_t *canonical_signer_name = NULL;
-#define MAX_HASH_SIZE ECDSA_SHA256_HASH_SIZE
-    uint8_t digest[MAX_HASH_SIZE];
-    size_t digest_length;
+    uint8_t digest[ECDSA_SHA256_HASH_SIZE];
 
-    switch (signature->data.sig.algorithm) {
-        case dnssec_keytype_ecdsa:
-            cc_digest_algorithm = kCCDigestSHA256;
-            digest_length = ECDSA_SHA256_HASH_SIZE;
-            break;
+    // Right now, the only supported KEY algorithm is ECDSAP256.
+    require_action_quiet(signature->data.sig.algorithm == dnssec_keytype_ecdsa, exit, encounter_error = true;
+        FAULT("Unsupported SIG(0) algorithm - SIG(0) algorithm: %u", signature->data.sig.algorithm));
 
-        default:
-            encounter_error = true;
-            FAULT("Unsupported SIG(0) algorithm - SIG(0) algorithm: %u", signature->data.sig.algorithm);
-            goto exit;
-    }
-    CCDigestCtx cc_digest_context;
-    CCDigestInit(cc_digest_algorithm, &cc_digest_context);
+    CC_SHA256_CTX cc_digest_context;
+    CC_SHA256_Init(&cc_digest_context);
 
     // data to be hashed = (SIG(0) RDATA without signature field) + (request - SIG(0)).
 
     // (SIG(0) RDATA without signature field) = SIG(0) fields without signer name + canonical signer name.
     // Copy SIG(0) fields without signer name.
-    CCDigestUpdate(&cc_digest_context, &message->data[signature->data.sig.start + SIG_HEADERLEN], SIG_STATIC_RDLEN);
+    CC_SHA256_Update(&cc_digest_context, &message->data[signature->data.sig.start + SIG_HEADERLEN], SIG_STATIC_RDLEN);
 
     // Construct and copy canonical signer name.
     size_t canonical_signer_name_length = dns_name_wire_length(signature->data.sig.signer);
-    canonical_signer_name = malloc(canonical_signer_name_length);
+    // CC_SHA256_Update only accepts CC_LONG type (which is uint32_t) length parameter, so we need to check if the
+    // canonical_signer_name_length has invalid value.
+    require_action_quiet(canonical_signer_name_length <= MAXDOMNAMELEN, exit, encounter_error = true;
+        FAULT("Invalid signer name length - signer name length: %zu", canonical_signer_name_length));
+
+    canonical_signer_name = srp_strict_malloc(canonical_signer_name_length);
     require_action_quiet(canonical_signer_name != NULL, exit, encounter_error = true;
                          ERROR("malloc failed when allocating memory - for canonical_signer_name, len: %lu",
                                canonical_signer_name_length));
@@ -208,35 +203,32 @@ create_data_to_verify(dns_wire_t *const message, const dns_rr_t *const signature
                          ERROR("Failed to write canonical name - canonical_signer_name_length: %lu",
                                canonical_signer_name_length));
 
-    CCDigestUpdate(&cc_digest_context, canonical_signer_name, canonical_signer_name_length);
+    CC_SHA256_Update(&cc_digest_context, canonical_signer_name, (CC_LONG)canonical_signer_name_length);
 
     // Copy (request - SIG(0)).
     // The authority response count is before the counts have been adjusted for the inclusion of the SIG(0).
     message->arcount = htons(ntohs(message->arcount) - 1);
-    CCDigestUpdate(&cc_digest_context, (uint8_t *)message, offsetof(dns_wire_t, data) + signature->data.sig.start);
+    CC_SHA256_Update(&cc_digest_context, (uint8_t *)message, offsetof(dns_wire_t, data) + signature->data.sig.start);
     // Recover the count after copying.
     message->arcount = htons(ntohs(message->arcount) + 1);
 
     // Generate the final digest.
-    CCDigestFinal(&cc_digest_context, digest);
+    CC_SHA256_Final(digest, &cc_digest_context);
 
     // Create CFDataRef.
-    data_to_verify_cfdata = CFDataCreate(kCFAllocatorDefault, digest, digest_length);
+    data_to_verify_cfdata = CFDataCreate(kCFAllocatorDefault, digest, sizeof(digest));
     require_action_quiet(data_to_verify_cfdata != NULL, exit, encounter_error = true;
                          ERROR("CFDataCreate failed when creating data_to_verify_cfdata"));
 
     encounter_error = false;
 exit:
-    if (canonical_signer_name != NULL) {
-        free(canonical_signer_name);
-    }
+    srp_strict_free(&canonical_signer_name);
     if (encounter_error) {
-        if (data_to_verify_cfdata != NULL) {
-            CFRelease(data_to_verify_cfdata);
-        }
+        srp_cf_forget(&data_to_verify_cfdata);
     }
     return data_to_verify_cfdata;
 }
+#endif // !TARGET_OS_OSX
 
 //======================================================================================================================
 

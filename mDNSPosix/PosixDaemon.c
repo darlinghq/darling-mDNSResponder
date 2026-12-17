@@ -1,11 +1,12 @@
-/*
- * Copyright (c) 2003-2019 Apple Inc. All rights reserved.
+/* -*- Mode: C; tab-width: 4; c-file-style: "bsd"; c-basic-offset: 4; fill-column: 108; indent-tabs-mode: nil; -*-
+ *
+ * Copyright (c) 2003-2024 Apple Inc. All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
  *
- *     http://www.apache.org/licenses/LICENSE-2.0
+ *     https://www.apache.org/licenses/LICENSE-2.0
  *
  * Unless required by applicable law or agreed to in writing, software
  * distributed under the License is distributed on an "AS IS" BASIS,
@@ -48,11 +49,13 @@ extern int daemon(int, int);
 #include "mDNSUNP.h"        // For daemon()
 #include "uds_daemon.h"
 #include "PlatformCommon.h"
-#include "posix_utilities.h"    // For getLocalTimestamp()
+#include "SCCSVersioning.h"
 
+#ifndef UNICAST_DISABLED
 #define CONFIG_FILE "/etc/mdnsd.conf"
 static domainname DynDNSZone;                // Default wide-area zone for service registration
 static domainname DynDNSHostname;
+#endif
 
 #define RR_CACHE_SIZE 500
 static CacheEntity gRRCache[RR_CACHE_SIZE];
@@ -87,6 +90,7 @@ mDNSlocal void mDNS_StatusCallback(mDNS *const m, mStatus result)
 
 static void Reconfigure(mDNS *m)
 {
+#ifndef UNICAST_DISABLED
     mDNSAddr DynDNSIP;
     const mDNSAddr dummy = { mDNSAddrType_IPv4, { { { 1, 1, 1, 1 } } } };;
     mDNS_SetPrimaryInterfaceInfo(m, NULL, NULL, NULL);
@@ -96,19 +100,21 @@ static void Reconfigure(mDNS *m)
     mDNSPlatformSourceAddrForDest(&DynDNSIP, &dummy);
     if (DynDNSHostname.c[0]) mDNS_AddDynDNSHostName(m, &DynDNSHostname, NULL, NULL);
     if (DynDNSIP.type) mDNS_SetPrimaryInterfaceInfo(m, &DynDNSIP, NULL, NULL);
+#endif
     mDNS_ConfigChanged(m);
 }
 
 // Do appropriate things at startup with command line arguments. Calls exit() if unhappy.
-mDNSlocal void ParseCmdLinArgs(int argc, char **argv)
+mDNSlocal void ParseCmdLineArgs(int argc, char **argv)
 {
+    mDNSBool foreground = mDNSfalse;
     if (argc > 1)
     {
         if (0 == strcmp(argv[1], "-debug")) mDNS_DebugMode = mDNStrue;
-        else printf("Usage: %s [-debug]\n", argv[0]);
+        else if (0 == strcmp(argv[1], "-foreground")) foreground = mDNStrue;
+        else printf("Usage: %s [-debug|-foreground]\n", argv[0]);
     }
-
-    if (!mDNS_DebugMode)
+    if (!mDNS_DebugMode && !foreground)
     {
         int result = daemon(0, 0);
         if (result != 0) { LogMsg("Could not run as daemon - exiting"); exit(result); }
@@ -122,18 +128,18 @@ mDNSlocal void ParseCmdLinArgs(int argc, char **argv)
 mDNSlocal void DumpStateLog()
 // Dump a little log of what we've been up to.
 {
-    char timestamp[64]; // 64 is enough to store the UTC timestmp
-    
+    char timestamp[MIN_TIMESTAMP_STRING_LENGTH];
+
     mDNSu32 major_version = _DNS_SD_H / 10000;
     mDNSu32 minor_version1 = (_DNS_SD_H - major_version * 10000) / 100;
     mDNSu32 minor_version2 = _DNS_SD_H % 100;
 
-    getLocalTimestamp(timestamp, sizeof(timestamp));
+    getLocalTimestampNow(timestamp, sizeof(timestamp));
     LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT, "---- BEGIN STATE LOG ---- (%s mDNSResponder Build %d.%02d.%02d)", timestamp, major_version, minor_version1, minor_version2);
 
     udsserver_info_dump_to_fd(STDERR_FILENO);
 
-    getLocalTimestamp(timestamp, sizeof(timestamp));
+    getLocalTimestampNow(timestamp, sizeof(timestamp));
     LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT, "---- END STATE LOG ---- (%s mDNSResponder Build %d.%02d.%02d)", timestamp, major_version, minor_version1, minor_version2);
 }
 
@@ -145,6 +151,7 @@ mDNSlocal mStatus MainLoop(mDNS *m) // Loop until we quit.
     mDNSPosixListenForSignalInEventLoop(SIGINT);
     mDNSPosixListenForSignalInEventLoop(SIGTERM);
     mDNSPosixListenForSignalInEventLoop(SIGUSR1);
+    mDNSPosixListenForSignalInEventLoop(SIGUSR2);
     mDNSPosixListenForSignalInEventLoop(SIGPIPE);
     mDNSPosixListenForSignalInEventLoop(SIGHUP) ;
 
@@ -172,6 +179,11 @@ mDNSlocal mStatus MainLoop(mDNS *m) // Loop until we quit.
 
         if (sigismember(&signals, SIGHUP )) Reconfigure(m);
         if (sigismember(&signals, SIGUSR1)) DumpStateLog();
+        if (sigismember(&signals, SIGUSR2))
+        {
+            mDNS_DebugLoggingEnabled = !mDNS_DebugLoggingEnabled;
+            LogMsg("Received SIGUSR2 - %s debug level logging.", mDNS_DebugLoggingEnabled ? "Enable" : "Disable");
+        }
         // SIGPIPE happens when we try to write to a dead client; death should be detected soon in request_callback() and cleaned up.
         if (sigismember(&signals, SIGPIPE)) LogMsg("Received SIGPIPE - ignoring");
         if (sigismember(&signals, SIGINT) || sigismember(&signals, SIGTERM)) break;
@@ -183,7 +195,10 @@ int main(int argc, char **argv)
 {
     mStatus err;
 
-    ParseCmdLinArgs(argc, argv);
+    ParseCmdLineArgs(argc, argv);
+
+    // Enable mDNSResponder logging by default.
+    mDNS_LoggingEnabled = mDNStrue;
 
     LogMsg("%s starting", mDNSResponderVersionString);
 
@@ -244,7 +259,7 @@ mStatus udsSupportAddFDToEventLoop(int fd, udsEventCallback callback, void *cont
     return mDNSPosixAddFDToEventLoop(fd, callback, context);
 }
 
-int udsSupportReadFD(dnssd_sock_t fd, char *buf, int len, int flags, void *platform_data)
+ssize_t udsSupportReadFD(dnssd_sock_t fd, char *buf, mDNSu32 len, int flags, void *platform_data)
 {
     (void) platform_data;
     return recv(fd, buf, len, flags);
@@ -271,10 +286,4 @@ asm (".desc ___crashreporter_info__, 0x10");
 #endif
 
 // For convenience when using the "strings" command, this is the last thing in the file
-#if mDNSResponderVersion > 1
-mDNSexport const char mDNSResponderVersionString_SCCS[] = "@(#) mDNSResponder-" STRINGIFY(mDNSResponderVersion) " (" __DATE__ " " __TIME__ ")";
-#elif MDNS_VERSIONSTR_NODTS
-mDNSexport const char mDNSResponderVersionString_SCCS[] = "@(#) mDNSResponder (Engineering Build)";
-#else
-mDNSexport const char mDNSResponderVersionString_SCCS[] = "@(#) mDNSResponder (Engineering Build) (" __DATE__ " " __TIME__ ")";
-#endif
+mDNSexport const char mDNSResponderVersionString_SCCS[] = MDNSRESPONDER_SCCS_VERSION_STRING_HYPHENATED(mDNSResponder);
