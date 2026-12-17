@@ -1209,7 +1209,7 @@ static void process_message(struct conn* c, const ipc_msg_hdr* h, uint32_t datal
 			req_kill(r);
 		return;
 	}
-	if (m.op == send_bpf)
+	if (m.op == send_bpf_OBSOLETE)
 		return; /* a packet filter descriptor: nothing to do for it */
 
 	separate = op_needs_error_socket(c, m.op);

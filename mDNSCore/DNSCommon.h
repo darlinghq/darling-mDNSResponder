@@ -1,12 +1,12 @@
 /* -*- Mode: C; tab-width: 4 -*-
  *
- * Copyright (c) 2002-2020 Apple Inc. All rights reserved.
+ * Copyright (c) 2002-2024 Apple Inc. All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
  *
- *     http://www.apache.org/licenses/LICENSE-2.0
+ *     https://www.apache.org/licenses/LICENSE-2.0
  *
  * Unless required by applicable law or agreed to in writing, software
  * distributed under the License is distributed on an "AS IS" BASIS,
@@ -19,6 +19,14 @@
 #define __DNSCOMMON_H_
 
 #include "mDNSEmbeddedAPI.h"
+
+// For gettimeofday
+#if !defined(_WIN32)
+#include <sys/time.h>
+#else
+#include "PosixCompat.h"
+#endif
+
 
 #ifdef  __cplusplus
 extern "C" {
@@ -33,10 +41,31 @@ extern "C" {
 #define STRINGIFY_ARGUMENT_WITHOUT_EXPANSION(s) # s
 #define STRINGIFY(s) STRINGIFY_ARGUMENT_WITHOUT_EXPANSION(s)
 
-// ***************************************************************************
-#if COMPILER_LIKES_PRAGMA_MARK
-#pragma mark - DNS Protocol Constants
+#define ReadField16(PTR) ((mDNSu16)((((mDNSu16)((const mDNSu8 *)(PTR))[0]) << 8) | ((mDNSu16)((const mDNSu8 *)(PTR))[1])))
+#define ReadField32(PTR) \
+    ((mDNSu32)( \
+        (((mDNSu32)((const mDNSu8 *)(PTR))[0]) << 24) | \
+        (((mDNSu32)((const mDNSu8 *)(PTR))[1]) << 16) | \
+        (((mDNSu32)((const mDNSu8 *)(PTR))[2]) <<  8) | \
+         ((mDNSu32)((const mDNSu8 *)(PTR))[3])))
+
+#ifdef UINT64_MAX
+
+#define ReadField64(PTR) \
+    ((uint64_t)( \
+        (((uint64_t)((const mDNSu8 *)(PTR))[0]) << 56) | \
+        (((uint64_t)((const mDNSu8 *)(PTR))[1]) << 48) | \
+        (((uint64_t)((const mDNSu8 *)(PTR))[2]) << 40) | \
+        (((uint64_t)((const mDNSu8 *)(PTR))[3]) << 32) | \
+        (((uint64_t)((const mDNSu8 *)(PTR))[4]) << 24) | \
+        (((uint64_t)((const mDNSu8 *)(PTR))[5]) << 16) | \
+        (((uint64_t)((const mDNSu8 *)(PTR))[6]) <<  8) | \
+         ((uint64_t)((const mDNSu8 *)(PTR))[7])))
+
 #endif
+
+// ***************************************************************************
+// MARK: - DNS Protocol Constants
 
 typedef enum
 {
@@ -88,33 +117,128 @@ typedef enum
 
 
 // ***************************************************************************
-#if COMPILER_LIKES_PRAGMA_MARK
-#pragma mark -
-#pragma mark - General Utility Functions
-#endif
+// MARK: - General Utility Functions
 
 extern NetworkInterfaceInfo *GetFirstActiveInterface(NetworkInterfaceInfo *intf);
 extern mDNSInterfaceID GetNextActiveInterfaceID(const NetworkInterfaceInfo *intf);
 
 extern mDNSu32 mDNSRandom(mDNSu32 max);     // Returns pseudo-random result from zero to max inclusive
 
-#if !MDNSRESPONDER_SUPPORTS(APPLE, QUERIER)
 extern mDNSu32 mDNS_GetNextResolverGroupID(void);
-#endif
+
+MDNS_CLOSED_ENUM(mDNSNonCryptoHash, mDNSu8,
+    mDNSNonCryptoHash_FNV1a   = 0,
+    mDNSNonCryptoHash_SDBM    = 1,
+);
+
+/*!
+ *  @brief
+ *      Calculate hash given previous calculated hash and new bytes, with given hash algorithm.
+ *
+ *  @param algorithm
+ *      The hash algorithm to use.
+ *
+ *  @param previousHash
+ *      The hash of previous bytes that has been calculated.
+ *
+ *  @param bytes
+ *      Bytes to update the hash.
+ *
+ *  @param len
+ *      The length of the bytes.
+ *
+ *  @result
+ *      The hash value of (previous bytes + new bytes).
+ */
+extern mDNSu32 mDNS_NonCryptoHashUpdateBytes(mDNSNonCryptoHash algorithm, mDNSu32 previousHash, const mDNSu8 *bytes,
+    mDNSu32 len);
+
+/*!
+ *  @brief
+ *      Calculate hash of the bytes.
+ *
+ *  @param algorithm
+ *      The hash algorithm to use.
+ *
+ *  @param bytes
+ *      Bytes to calculate the hash.
+ *
+ *  @param len
+ *      The length of the bytes.
+ *
+ *  @result
+ *      The hash value.
+ */
+extern mDNSu32 mDNS_NonCryptoHash(mDNSNonCryptoHash algorithm, const mDNSu8 *bytes, mDNSu32 len);
+
+/*!
+ *    @brief
+ *      Computes the 32-bit FNV-1a (non-cryptographic) hash value for an domain name.
+ *
+ *    @param name
+ *      The domain name.
+ *
+ *    @result
+ *      The hash value.
+ *
+ *    @discussion
+ *      Since domain name is case-insensitive, to make sure that hash values still match when the case changes,
+ *      the hash value is calculated with the normalized domain name by treating uppercase ASCII letters to their
+ *      lowercase counterparts.
+ *
+ *      For more information about FNV Non-Cryptographic Hash ,
+ *      see <https://datatracker.ietf.org/doc/html/draft-eastlake-fnv-21>.
+ */
+extern mDNSu32 mDNS_DomainNameFNV1aHash(const domainname *name);
+
+extern mDNSs32 mDNSGetTimeOfDay(struct timeval *tv, struct timezone *tz);
 
 // ***************************************************************************
-#if COMPILER_LIKES_PRAGMA_MARK
-#pragma mark -
-#pragma mark - Domain Name Utility Functions
-#endif
+// MARK: - Domain Name Utility Functions
 
 #define mDNSSubTypeLabel   "\x04_sub"
 
-#define mDNSIsDigit(X)     ((X) >= '0' && (X) <= '9')
-#define mDNSIsUpperCase(X) ((X) >= 'A' && (X) <= 'Z')
-#define mDNSIsLowerCase(X) ((X) >= 'a' && (X) <= 'z')
-#define mDNSIsLetter(X)    (mDNSIsUpperCase(X) || mDNSIsLowerCase(X))
-    
+#define mDNSIsDigit(X)      ((X) >= '0' && (X) <= '9')
+#define mDNSIsUpperCase(X)  ((X) >= 'A' && (X) <= 'Z')
+#define mDNSIsLowerCase(X)  ((X) >= 'a' && (X) <= 'z')
+#define mDNSIsLetter(X)     (mDNSIsUpperCase(X) || mDNSIsLowerCase(X))
+#define mDNSIsPrintASCII(X) (((X) >= 32) && ((X) <= 126))
+
+/*!
+ *  @brief
+ *      Convert ASCII uppercase character to its lowercase counterparts.
+ *
+ *  @param c
+ *      The ASCII character.
+ *
+ *  @result
+ *      The lowercase value of the character, if the original one is uppercase, otherwise, the original value.
+ */
+static inline int
+mDNSASCIITolower(const int c)
+{
+    if (mDNSIsUpperCase(c))
+    {
+        return (c + ('a' - 'A'));
+    }
+    else
+    {
+        return c;
+    }
+}
+
+/*!
+ *  @brief
+ *      Check if the string consists of all valid UTF-8 characters.
+ *
+ *  @param str
+ *      The string ending with NULL.
+ *
+ *  @result
+ *      True if the string consists of valid UTF-8 characters, otherwise, false.
+ */
+extern mDNSBool mDNSAreUTF8String(const char *str);
+
 // We believe we have adequate safeguards to protect against cache poisoning.
 // In the event that someone does find a workable cache poisoning attack, we want to limit the lifetime of the poisoned entry.
 // We set the maximum allowable TTL to one hour.
@@ -122,6 +246,28 @@ extern mDNSu32 mDNS_GetNextResolverGroupID(void);
 
 #define mDNSMaximumMulticastTTLSeconds  (mDNSu32)4500
 #define mDNSMaximumUnicastTTLSeconds    (mDNSu32)3600
+
+// Adjustment factor to avoid race condition (used for unicast cache entries) :
+// Suppose real record has TTL of 3600, and our local caching server has held it for 3500 seconds, so it returns an aged TTL of 100.
+// If we do our normal refresh at 80% of the TTL, our local caching server will return 20 seconds, so we'll do another
+// 80% refresh after 16 seconds, and then the server will return 4 seconds, and so on, in the fashion of Zeno's paradox.
+// To avoid this, we extend the record's effective TTL to give it a little extra grace period.
+// We adjust the 100 second TTL to 127. This means that when we do our 80% query after 102 seconds,
+// the cached copy at our local caching server will already have expired, so the server will be forced
+// to fetch a fresh copy from the authoritative server, and then return a fresh record with the full TTL of 3600 seconds.
+
+#define RRAdjustTTL(ttl) ((ttl) + ((ttl)/4) + 2)
+#define RRUnadjustedTTL(ttl) ((((ttl) - 2) * 4) / 5)
+
+typedef enum
+{
+    uDNS_LLQ_Not = 0,   // Normal uDNS answer: Flush any stale records from cache, and respect record TTL
+    uDNS_LLQ_Ignore,    // LLQ initial challenge packet: ignore -- has no useful records for us
+    uDNS_LLQ_Entire,    // LLQ initial set of answers: Flush any stale records from cache, but assume TTL is 2 x LLQ refresh interval
+    uDNS_LLQ_Events     // LLQ event packet: don't flush cache; assume TTL is 2 x LLQ refresh interval
+} uDNS_LLQType;
+
+extern mDNSu32 GetEffectiveTTL(uDNS_LLQType LLQType, mDNSu32 ttl);
 
 #define mDNSValidHostChar(X, notfirst, notlast) (mDNSIsLetter(X) || mDNSIsDigit(X) || ((notfirst) && (notlast) && (X) == '-') )
 
@@ -135,11 +281,10 @@ extern mDNSu32 RemoveLabelSuffix(domainlabel *name, mDNSBool RichText);
 extern void AppendLabelSuffix(domainlabel *const name, mDNSu32 val, const mDNSBool RichText);
 #define ValidateDomainName(N) (DomainNameLength(N) <= MAX_DOMAIN_NAME)
 
+extern mDNSBool IsSubdomain(const domainname *const subdomain, const domainname *const domain);
+
 // ***************************************************************************
-#if COMPILER_LIKES_PRAGMA_MARK
-#pragma mark -
-#pragma mark - Resource Record Utility Functions
-#endif
+// MARK: - Resource Record Utility Functions
 
 // IdenticalResourceRecord returns true if two resources records have
 // the same name, type, class, and identical rdata (InterfaceID and TTL may differ)
@@ -155,27 +300,42 @@ extern void AppendLabelSuffix(domainlabel *const name, mDNSu32 val, const mDNSBo
 // By swapping the checks so that we check the RDATA first, we can quickly detect when it's different
 // (99% of the time) and then bail out before we waste time on the expensive SameDomainName() check.
 
-#define IdenticalResourceRecord(r1,r2) ( \
-        (r1)->rrtype    == (r2)->rrtype      && \
-        (r1)->rrclass   == (r2)->rrclass     && \
-        (r1)->namehash  == (r2)->namehash    && \
-        (r1)->rdlength  == (r2)->rdlength    && \
-        (r1)->rdatahash == (r2)->rdatahash   && \
-        SameRDataBody((r1), &(r2)->rdata->u, SameDomainName) && \
-        SameDomainName((r1)->name, (r2)->name))
+extern mDNSBool SameRDataBody(const ResourceRecord *const r1, const RDataBody *const r2, DomainNameComparisonFn *samename);
 
-#define IdenticalSameNameRecord(r1,r2) ( \
-        (r1)->rrtype    == (r2)->rrtype      && \
-        (r1)->rrclass   == (r2)->rrclass     && \
-        (r1)->rdlength  == (r2)->rdlength    && \
-        (r1)->rdatahash == (r2)->rdatahash   && \
-        SameRDataBody((r1), &(r2)->rdata->u, SameDomainName))
+static inline mDNSBool IdenticalSameNameRecord(const ResourceRecord *const r1, const ResourceRecord *const r2)
+{
+    return
+    (
+         r1->rrtype         == r2->rrtype       &&
+         r1->rrclass        == r2->rrclass      &&
+         r1->rdlength       == r2->rdlength     &&
+         r1->rdatahash      == r2->rdatahash    &&
+         SameRDataBody(r1, &r2->rdata->u, SameDomainName)
+    );
+}
+
+static inline mDNSBool IdenticalResourceRecord(const ResourceRecord *const r1, const ResourceRecord *const r2)
+{
+    return
+    (
+        r1->namehash == r2->namehash        &&
+        IdenticalSameNameRecord(r1, r2)     &&
+        SameDomainName(r1->name, r2->name)
+    );
+}
 
 // A given RRType answers a QuestionType if RRType is CNAME, or types match, or QuestionType is ANY,
-// or the RRType is NSEC and positively asserts the nonexistence of the type being requested
-#define RRTypeAnswersQuestionType(R,Q) ((R)->rrtype == kDNSType_CNAME || (R)->rrtype == (Q) || (Q) == kDNSQType_ANY || RRAssertsNonexistence((R),(Q)))
+// or the RRType is NSEC and positively asserts the nonexistence of the type being requested from multicast,
+// or the question requires the corresponding DNSSEC RRs,
+// or the RRType is RRSIG that covers the the type being requested.
+
+typedef mDNSu32 RRTypeAnswersQuestionTypeFlags;
+#define kRRTypeAnswersQuestionTypeFlagsNone 0
+extern mDNSBool RRTypeAnswersQuestionType(const ResourceRecord *rr, mDNSu16 qtype, RRTypeAnswersQuestionTypeFlags flags);
+
 // Unicast NSEC records have the NSEC bit set whereas the multicast NSEC ones don't
 #define UNICAST_NSEC(rr) ((rr)->rrtype == kDNSType_NSEC && RRAssertsExistence((rr), kDNSType_NSEC))
+#define MULTICAST_NSEC(rr) ((rr)->rrtype == kDNSType_NSEC && RRAssertsNonexistence((rr), kDNSType_NSEC))
 
 extern mDNSu32 RDataHashValue(const ResourceRecord *const rr);
 extern mDNSBool SameRDataBody(const ResourceRecord *const r1, const RDataBody *const r2, DomainNameComparisonFn *samename);
@@ -190,6 +350,35 @@ extern mDNSu16 GetRDLength(const ResourceRecord *const rr, mDNSBool estimate);
 extern mDNSBool ValidateRData(const mDNSu16 rrtype, const mDNSu16 rdlength, const RData *const rd);
 extern mStatus DNSNameToLowerCase(domainname *d, domainname *result);
 
+/*!
+ *  @brief
+ *      Gets a pointer to a resource record's record data in wire format.
+ *
+ *  @param rr
+ *      The resource record object.
+ *
+ *  @param bytesBuffer
+ *      The buffer to be used as a temporary space to hold a resource record's record data in wire format if no
+ *      existing wire-format rdata is available.
+ *
+ *  @param bufferSize
+ *      The size of the buffer.
+ *
+ *  @param outRDataLen
+ *      If non-NULL, the address of a variable to set to the length of the resource record's record data in
+ *      wire format.
+ *
+ *  @param outError
+ *      If non-NULL, the address of a variable to set to either a non-zero error code if this function fails, or
+ *      `mStatus_NoError` if this function succeeds.
+ *
+ *  @result
+ *      The pointer to the resource record's record data in wire format if no error occurs. Otherwise mDNSNULL
+ *      and `outError` is set to a non-zero error code.
+ */
+extern const mDNSu8 * ResourceRecordGetRDataBytesPointer(const ResourceRecord *rr, mDNSu8 *bytesBuffer,
+    mDNSu16 bufferSize, mDNSu16 *outRDataLen, mStatus *outError);
+
 #define GetRRDomainNameTarget(RR) (                                                                          \
         ((RR)->rrtype == kDNSType_NS || (RR)->rrtype == kDNSType_CNAME || (RR)->rrtype == kDNSType_PTR || (RR)->rrtype == kDNSType_DNAME) ? &(RR)->rdata->u.name        : \
         ((RR)->rrtype == kDNSType_MX || (RR)->rrtype == kDNSType_AFSDB || (RR)->rrtype == kDNSType_RT  || (RR)->rrtype == kDNSType_KX   ) ? &(RR)->rdata->u.mx.exchange : \
@@ -198,10 +387,7 @@ extern mStatus DNSNameToLowerCase(domainname *d, domainname *result);
 #define LocalRecordReady(X) ((X)->resrec.RecordType != kDNSRecordTypeUnique)
 
 // ***************************************************************************
-#if COMPILER_LIKES_PRAGMA_MARK
-#pragma mark -
-#pragma mark - DNS Message Creation Functions
-#endif
+// MARK: - DNS Message Creation Functions
 
 extern void InitializeDNSMessage(DNSMessageHeader *h, mDNSOpaque16 id, mDNSOpaque16 flags);
 extern const mDNSu8 *FindCompressionPointer(const mDNSu8 *const base, const mDNSu8 *const end, const mDNSu8 *const domname);
@@ -224,10 +410,24 @@ extern mDNSu8 *PutResourceRecordTTLWithLimit(DNSMessage *const msg, mDNSu8 *ptr,
 
 #define PutResourceRecord(MSG, P, C, RR) PutResourceRecordTTL((MSG), (P), (C), (RR), (RR)->rroriginalttl)
 
+// Calculate TSR only OPT space
+// Assume local variable 'tsrOptsCount'
+#define TSR_OPT_SPACE           (tsrOptsCount * DNSOpt_TSRData_Space)
+#define TSR_OPT_HEADER_SPACE    (tsrOptsCount ? DNSOpt_Header_Space : 0)
+#define TSR_OPT_TOTAL_SPACE     (TSR_OPT_SPACE + TSR_OPT_HEADER_SPACE)
+
+#define PutResourceRecordTSR(msg, ptr, count, rr) \
+    PutResourceRecordTTLWithLimit((msg), (ptr), (count), (rr), (rr)->rroriginalttl, (msg)->data + AllowedRRSpace(msg) - TSR_OPT_TOTAL_SPACE)
+
+// Calculate OPT space
+// Assume local variables 'OwnerRecordSpace', 'TraceRecordSpace' & 'tsrOptsCount'
+#define RR_OPT_SPACE    \
+    (OwnerRecordSpace + TraceRecordSpace + TSR_OPT_SPACE +     \
+    ((OwnerRecordSpace || TraceRecordSpace) ? 0 : TSR_OPT_HEADER_SPACE))
+
 // The PutRR_OS variants assume a local variable 'm', put build the packet at m->omsg,
-// and assume local variables 'OwnerRecordSpace' & 'TraceRecordSpace' indicating how many bytes (if any) to reserve to add an OWNER/TRACER option at the end
 #define PutRR_OS_TTL(ptr, count, rr, ttl) \
-    PutResourceRecordTTLWithLimit(&m->omsg, (ptr), (count), (rr), (ttl), m->omsg.data + AllowedRRSpace(&m->omsg) - OwnerRecordSpace - TraceRecordSpace)
+    PutResourceRecordTTLWithLimit(&m->omsg, (ptr), (count), (rr), (ttl), m->omsg.data + AllowedRRSpace(&m->omsg) - RR_OPT_SPACE)
 
 #define PutRR_OS(P, C, RR) PutRR_OS_TTL((P), (C), (RR), (RR)->rroriginalttl)
 
@@ -245,10 +445,7 @@ extern int baseEncode(char *buffer, int blen, const mDNSu8 *data, int len, int e
 extern void NSEC3Parse(const ResourceRecord *const rr, mDNSu8 **salt, int *hashLength, mDNSu8 **nxtName, int *bitmaplen, mDNSu8 **bitmap);
 
 // ***************************************************************************
-#if COMPILER_LIKES_PRAGMA_MARK
-#pragma mark -
-#pragma mark - DNS Message Parsing Functions
-#endif
+// MARK: - DNS Message Parsing Functions
 
 #define HashSlotFromNameHash(X) ((X) % CACHE_HASH_SLOTS)
 extern mDNSu32 DomainNameHashValue(const domainname *const name);
@@ -275,7 +472,7 @@ extern void DumpPacket(mStatus status, mDNSBool sent, const char *transport, con
     mDNSInterfaceID interfaceID);
 extern mDNSBool RRAssertsNonexistence(const ResourceRecord *const rr, mDNSu16 type);
 extern mDNSBool RRAssertsExistence(const ResourceRecord *const rr, mDNSu16 type);
-extern mDNSBool BitmapTypeCheck(mDNSu8 *bmap, int bitmaplen, mDNSu16 type);
+extern mDNSBool BitmapTypeCheck(const mDNSu8 *bmap, int bitmaplen, mDNSu16 type);
 
 extern mDNSu16 swap16(mDNSu16 x);
 extern mDNSu32 swap32(mDNSu32 x);
@@ -283,42 +480,92 @@ extern mDNSu32 swap32(mDNSu32 x);
 extern mDNSBool GetReverseIPv6Addr(const domainname *inQName, mDNSu8 outIPv6[16]);
 
 // ***************************************************************************
-#if COMPILER_LIKES_PRAGMA_MARK
-#pragma mark -
-#pragma mark - Packet Sending Functions
-#endif
+// MARK: - Packet Sending Functions
 extern mStatus mDNSSendDNSMessage(mDNS *const m, DNSMessage *const msg, mDNSu8 *end,
                                   mDNSInterfaceID InterfaceID, TCPSocket *tcpSrc, UDPSocket *udpSrc, const mDNSAddr *dst,
                                   mDNSIPPort dstport, DomainAuthInfo *authInfo, mDNSBool useBackgroundTrafficClass);
 
 // ***************************************************************************
-#if COMPILER_LIKES_PRAGMA_MARK
-#pragma mark -
-#pragma mark - RR List Management & Task Management
-#endif
+// MARK: - DNSQuestion Functions
+
+
+
+
+// ***************************************************************************
+// MARK: - RR List Management & Task Management
 
 extern void ShowTaskSchedulingError(mDNS *const m);
-extern void mDNS_Lock_(mDNS *const m, const char * const functionname);
-extern void mDNS_Unlock_(mDNS *const m, const char * const functionname);
-    
+
+/*!
+ *  @brief
+ *      Check if the locking state is valid or not by comparing the values of <code> mDNS_busy</code> and <code> mDNS_reentrancy</code>, and it also
+ *      remembers the last function (with the source file line number) that succeeds in doing lock operation including "Lock", "Unlock", "Drop", "Reclaim". If any
+ *      invalid lock state is detected, an error message with the function name of the last successful lock operator will be printed to help debug.
+ *
+ *  @param operation
+ *      A text description of the lock operation that would be finished after(or before) this lock state checking, possible values are "Lock", "Unlock",
+ *      "Drop Lock", "Reclaim Lock" and "Check Lock".
+ *
+ *  @param checkIfLockHeld
+ *      A boolean value to indicate if the caller wants to check if it currently holds the lock. If the lock is not held or the lock state is invalid, an error message will
+ *      be printed.
+ *
+ *  @param mDNS_busy
+ *      The mDNS_busy value getting from the mDNS_struct object, its value indicates how many times the lock have been grabbed. Note that the caller can grab
+ *      the lock and drop it before the user callback to allow the callback to grab the lock again. There should be only one who has grabbed the lock while not
+ *      dropping it.
+ *
+ *  @param mDNS_reentrancy
+ *      The mDNS_reentrancy getting from the mDNS_struct object, its value indicates how many times the lock have been dropped before callback after being
+ *      grabbed by others. In other words, it indicates the depth of callback stack.
+ *
+ *  @param functionName
+ *      The name of the function that calls <code>mDNS_VerifyLockState()</code>.
+ *
+ *  @param lineNumber
+ *      The line number in the source code file where <code>mDNS_VerifyLockState()</code> gets called.
+ *
+ *  @discussion
+ *      This function is called whenever mDNSResponder enters/exits the critical section to help avoid the lock-related bug when mDNSResponder is compiled
+ *      with multi-thread support. On all Apple platforms, we have only two threads, one is the main queue for the main event loop, the other one is the K queue for
+ *      the network configuration event, so we can almost treat mDNSResponder on Apple platform as a single-thread daemon. Such locking issues do not
+ *      always happen because the lock cannot be grabbed twice by different process in a single-thread process. However, mDNSResponder core code should
+ *      not assume that single-thread model is always available, and it should be aware of the possible locking race condition and avoid those.
+ *      <code>mDNS_VerifyLockState()</code> is created to check the state of the lock and make sure the lock is operated correctly even on a single-thread
+ *      environment. When it detects any possible lock inconsistency, it will print a log message with the last successful lock operator's name and the line number,
+ *      to help debug the lock-related bugs.
+ *
+ */
+void mDNS_VerifyLockState(const char *operation, mDNSBool checkIfLockHeld,
+    mDNSu32 mDNS_busy, mDNSu32 mDNS_reentrancy, const char *functionName, mDNSu32 lineNumber);
+
+extern void mDNS_Lock_(mDNS *m, const char *functionname, mDNSu32 lineNumber);
+extern void mDNS_Unlock_(mDNS *m, const char *functionname, mDNSu32 lineNumber);
+
 #if defined(_WIN32)
  #define __func__ __FUNCTION__
 #endif
 
-#define mDNS_Lock(X) mDNS_Lock_((X), __func__)
+#define mDNS_Lock(X) mDNS_Lock_((X), __func__, __LINE__)
 
-#define mDNS_Unlock(X) mDNS_Unlock_((X), __func__)
+#define mDNS_Unlock(X) mDNS_Unlock_((X), __func__, __LINE__)
 
-#define mDNS_CheckLock(X) \
-    if ((X)->mDNS_busy != (X)->mDNS_reentrancy+1) LogMsg("%s: Lock not held! mDNS_busy (%ld) mDNS_reentrancy (%ld)", __func__, (X)->mDNS_busy, (X)->mDNS_reentrancy)
+#define mDNS_CheckLock(X) mDNS_VerifyLockState("Check Lock", mDNStrue, (X)->mDNS_busy, (X)->mDNS_reentrancy,   \
+                                               __func__, __LINE__)
 
-#define mDNS_DropLockBeforeCallback() do { m->mDNS_reentrancy++; \
-    if (m->mDNS_busy != m->mDNS_reentrancy) LogMsg("%s: Locking Failure! mDNS_busy (%ld) != mDNS_reentrancy (%ld)", __func__, m->mDNS_busy, m->mDNS_reentrancy); \
-    } while (0)
+#define mDNS_DropLockBeforeCallback()                                                                               \
+    do                                                                                                              \
+    {                                                                                                               \
+        m->mDNS_reentrancy++;                                                                                       \
+        mDNS_VerifyLockState("Drop Lock", mDNSfalse, m->mDNS_busy, m->mDNS_reentrancy, __func__, __LINE__);         \
+    } while (mDNSfalse)
 
-#define mDNS_ReclaimLockAfterCallback() do { \
-    if (m->mDNS_busy != m->mDNS_reentrancy) LogMsg("%s: Unlocking Failure! mDNS_busy (%ld) != mDNS_reentrancy (%ld)", __func__, m->mDNS_busy, m->mDNS_reentrancy); \
-    m->mDNS_reentrancy--; } while (0)
+#define mDNS_ReclaimLockAfterCallback()                                                                             \
+    do                                                                                                              \
+    {                                                                                                               \
+        mDNS_VerifyLockState("Reclaim Lock", mDNSfalse, m->mDNS_busy, m->mDNS_reentrancy, __func__, __LINE__);      \
+        m->mDNS_reentrancy--;                                                                                       \
+    } while (mDNSfalse)
 
 #ifdef  __cplusplus
 }

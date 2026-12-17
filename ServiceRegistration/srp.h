@@ -1,12 +1,12 @@
 /* srp.h
  *
- * Copyright (c) 2018 Apple Computer, Inc. All rights reserved.
+ * Copyright (c) 2018-2025 Apple Inc. All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
  *
- *     http://www.apache.org/licenses/LICENSE-2.0
+ *     https://www.apache.org/licenses/LICENSE-2.0
  *
  * Unless required by applicable law or agreed to in writing, software
  * distributed under the License is distributed on an "AS IS" BASIS,
@@ -20,462 +20,285 @@
 #ifndef __SRP_H
 #define __SRP_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#ifndef THREAD_DEVKIT_ADK
+#include <netinet/in.h>
+#endif
 #include <stdint.h>
 #include <stdbool.h>
+#include <string.h>
+#ifdef POSIX_BUILD
+#include <limits.h>
+#include <sys/param.h>
+#endif
+#ifdef MALLOC_DEBUG_LOGGING
+#  define MDNS_NO_STRICT 1
+#endif
+
+#include "srp-features.h"           // for feature flags
+
+
+/*!
+ *  @brief
+ *      Evaluates to non-zero if the compiler is Clang.
+ *
+ *  @discussion
+ *      __clang__ is defined when compiling with Clang, see
+ *      <https://clang.llvm.org/docs/LanguageExtensions.html#builtin-macros>.
+ */
+#if defined(__clang__)
+#   define SRP_COMPILER_IS_CLANG() 1
+#else
+#   define SRP_COMPILER_IS_CLANG() 0
+#endif
 
 #ifdef __clang__
-    #define NULLABLE _Nullable
-    #define NONNULL _Nonnull
+#define NULLABLE _Nullable
+#define NONNULL _Nonnull
+#define UNUSED __unused
 #else
-    #define NULLABLE
-    #define NONNULL
+#define NULLABLE
+#define NONNULL
+#define UNUSED __attribute__((unused))
+#ifdef POSIX_BUILD
+#else
+#define SRP_CRYPTO_MBEDTLS 1
+#endif // POSIX_BUILD
 #endif
 
-#ifdef DEBUG
-    #undef DEBUG
-    // #define DEBUG_VERBOSE
-#endif
+#define INT64_HEX_STRING_MAX 17     // Maximum size of an int64_t printed as hex, including NUL termination
 
-// We always want this until we start shipping
-#define DEBUG_VERBOSE
-
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wgnu-zero-variadic-macro-arguments"
-#ifdef THREAD_DEVKIT_ADK
-
-    #include "nrf_delay.h"
-
-    #define NULLABLE
-    #define NONNULL
-
-    #if !(DARWIN)
-        struct in_addr {
-            uint8_t s_addr;
-        };
-        typedef struct in6_addr {
-            union {
-                __uint8_t __u6_addr8[16];
-                __uint16_t __u6_addr16[8];
-                __uint32_t __u6_addr32[4];
-            } __u6_addr; /* 128-bit IP6 address */
-        } in6_addr_t;
-
-        #define s6_addr __u6_addr.__u6_addr8
-
-        #define ntohs(x) ((((uint16_t)(x) & 0xff00) >> 8) | (((uint16_t)(x) & 0xff) << 8))
-        #define htons(x) ntohs(x)
-
-        struct iovec {
-            void *base;
-            size_t len;
-        };
-    #endif // !(DARWIN)
-
-    #define OPENLOG(consolep)
-    #define DELAY 250
-    #define ERROR(fmt, ...) do {                               \
-            nrf_delay_ms(DELAY);                               \
-            HAPLogError(&kHAPLog_Default, fmt, ##__VA_ARGS__); \
-            nrf_delay_ms(DELAY);                               \
-        } while (0)
-    #define INFO(fmt, ...) do {                                \
-            nrf_delay_ms(DELAY);                               \
-            HAPLogInfo(&kHAPLog_Default, fmt, ##__VA_ARGS__);  \
-            nrf_delay_ms(DELAY);                               \
-        } while (0)
-
-    #ifdef DEBUG_VERBOSE
-        #define DEBUG(fmt, ...) do {                               \
-                nrf_delay_ms(DELAY);                               \
-                HAPLogDebug(&kHAPLog_Default, fmt, ##__VA_ARGS__); \
-                nrf_delay_ms(DELAY);                               \
-            } while (0)
-    #else // ifdef DEBUG_VERBOSE
-        #define DEBUG(fmt, ...)
-    #endif // ifdef DEBUG_VERBOSE
-
-    #define NO_CLOCK
-#else // ifdef THREAD_DEVKIT_ADK
-
-    #ifdef LOG_FPRINTF_STDERR
-        #define OPENLOG(consolep)
-        #define ERROR(fmt, ...) fprintf(stderr, fmt "\n", ##__VA_ARGS__)
-        #define INFO(fmt, ...)  fprintf(stderr, fmt "\n", ##__VA_ARGS__)
-        #ifdef DEBUG_VERBOSE
-            #ifdef IOLOOP_MACOS
-                int get_num_fds(void);
-            #endif // ifdef IOLOOP_MACOS
-            #define DEBUG(fmt, ...) fprintf(stderr, fmt "\n", ##__VA_ARGS__)
-        #else // ifdef DEBUG_VERBOSE
-            #define DEBUG(fmt, ...)
-        #endif
-    #else // ifdef LOG_FPRINTF_STDERR
-        #include <syslog.h>
-
-        // Apple device always has OS_LOG support.
-        #ifdef __APPLE__
-            #define OS_LOG_ENABLED 1
-            #include <os/log.h>
-
-            // Define log level
-            #define LOG_TYPE_FAULT      OS_LOG_TYPE_FAULT
-            #define LOG_TYPE_ERROR      OS_LOG_TYPE_ERROR
-            #define LOG_TYPE_DEFAULT    OS_LOG_TYPE_DEFAULT
-            #define LOG_TYPE_DEBUG      OS_LOG_TYPE_DEBUG
-            // Define log macro
-            #define log_with_component_and_type(CATEGORY, LEVEL, FORMAT, ...) os_log_with_type((CATEGORY), (LEVEL), \
-                                                                                (FORMAT), ##__VA_ARGS__)
-
-            #define OPENLOG(consolep) do {} while(0)
-            #define FAULT(FORMAT, ...)  log_with_component_and_type(OS_LOG_DEFAULT, LOG_TYPE_FAULT, FORMAT, \
-                                            ##__VA_ARGS__)
-            #define ERROR(FORMAT, ...)  log_with_component_and_type(OS_LOG_DEFAULT, LOG_TYPE_ERROR, FORMAT, \
-                                            ##__VA_ARGS__)
-
-            #ifdef DEBUG_VERBOSE
-                #ifdef DEBUG_FD_LEAKS
-                    int get_num_fds(void);
-                    #define INFO(FORMAT, ...) \
-                        do { \
-                            int foo = get_num_fds(); \
-                            log_with_component_and_type(OS_LOG_DEFAULT, LOG_TYPE_DEFAULT, "%d " FORMAT, foo, \
-                                ##__VA_ARGS__); \
-                        } while(0)
-                #else // ifdef IOLOOP_MACOS
-                    #define INFO(FORMAT, ...)   log_with_component_and_type(OS_LOG_DEFAULT, LOG_TYPE_DEFAULT, FORMAT, \
-                                                    ##__VA_ARGS__)
-                #endif // ifdef IOLOOP_MACOS
-
-                #define DEBUG(FORMAT, ...)  log_with_component_and_type(OS_LOG_DEFAULT, LOG_TYPE_DEBUG, FORMAT, \
-                                                ##__VA_ARGS__)
-            #else // ifdef DEBUG_VERBOSE
-                #define INFO(FORMAT, ...)   log_with_component_and_type(OS_LOG_DEFAULT, LOG_TYPE_DEFAULT, FORMAT, \
-                                                ##__VA_ARGS__)
-                #define DEBUG(FORMAT, ...)  do {} while(0)
-            #endif // ifdef DEBUG_VERBOSE
-        #else // ifdef __APPLE__
-            #define OS_LOG_ENABLED 0
-
-            #define OPENLOG(consolep) openlog("srp-mdns-proxy", (consolep ? LOG_PERROR : 0) | LOG_PID, LOG_DAEMON)
-            #define FAULT(fmt, ...) syslog(LOG_CRIT, fmt, ##__VA_ARGS__)
-            #define ERROR(fmt, ...) syslog(LOG_ERR, fmt, ##__VA_ARGS__)
-
-            #ifdef DEBUG_VERBOSE
-                #ifdef DEBUG_FD_LEAKS
-                    int get_num_fds(void);
-                    #define INFO(fmt, ...) \
-                        do { \
-                            int foo = get_num_fds(); \
-                            syslog(LOG_INFO, "%d " fmt, foo, ##__VA_ARGS__); \
-                        } while (0)
-                #else // ifdef IOLOOP_MACOS
-                    #define INFO(fmt, ...)  syslog(LOG_INFO, fmt, ##__VA_ARGS__)
-                #endif // ifdef IOLOOP_MACOS
-                #define DEBUG(fmt, ...) syslog(LOG_DEBUG, fmt, ##__VA_ARGS__)
-            #else // ifdef DEBUG_VERBOSE
-                #define INFO(fmt, ...)  syslog(LOG_INFO, fmt, ##__VA_ARGS__)
-                #define DEBUG(fmt, ...) do {} while(0)
-            #endif // ifdef DEBUG_VERBOSE
-        #endif // ifdef __APPLE__
-    #endif // ifdef LOG_FPRINTF_STDERR
-#endif // ifdef THREAD_DEVKIT_ADK
-
-//======================================================================================================================
-// MARK: - Logging Macros
-/**
- * With the logging routines defined above, the logging macros are defined to facilitate the log redaction enforced by
- * os_log on Apple platforms. By using the specifier "%{mask.hash}", the "<private>" text in the logs of customer device
- * would be shown as a hashing value, which could be used as a way to associate other SRP logs even if it's redacted.
+/*!
+ *  @brief
+ *      Stringizes the argument and passes it to the _Pragma() operator, which takes a string literal argument.
  *
- * On Apple platforms, the current existing log routines will be defined as:
- * #define log_with_component_and_type(CATEGORY, LEVEL, FORMAT, ...) os_log_with_type((CATEGORY), (LEVEL), (FORMAT), \
- *                                                                      ##__VA_ARGS__)
- * #define ERROR(FORMAT, ...)  log_with_component_and_type(OS_LOG_DEFAULT, LOG_TYPE_ERROR, FORMAT, ##__VA_ARGS__)
- * #define INFO(FORMAT, ...)   log_with_component_and_type(OS_LOG_DEFAULT, LOG_TYPE_DEFAULT, FORMAT, ##__VA_ARGS__)
- * #define DEBUG(FORMAT, ...)  log_with_component_and_type(OS_LOG_DEFAULT, LOG_TYPE_DEBUG, FORMAT, ##__VA_ARGS__)
- * And to follow the same log level with os_log, FAULT() is defined.
- * #define FAULT(FORMAT, ...)  log_with_component_and_type(OS_LOG_DEFAULT, LOG_TYPE_FAULT, FORMAT, ##__VA_ARGS__)
- * Therefore, all the previous logs would be put under OS_LOG_DEFAULT category.
- * FAULT level lof will be mapped to  LOG_TYPE_FAULT in os_log.
- * ERROR level log will be mapped to LOG_TYPE_ERROR in os_log.
- * INFO level log will be mapped to LOG_TYPE_DEFAULT in os_log.
- * DEBUG level log woll be mapped to LOG_TYPE_DEBUG in os_log.
+ *  @param ARG
+ *      The argument.
  *
- * On platforms other than Apple, syslog will be used to write logs.
- * FAULT level lof will be mapped to  LOG_CRIT in syslog.
- * ERROR level log will be mapped to LOG_ERR in syslog.
- * INFO level log will be mapped to LOG_INFO in syslog.
- * DEBUG level log woll be mapped to LOG_DEBUG in syslog.
+ *  @discussion
+ *      Useful for escaping double quotes. For example,
  *
- * The defined specifiers are:
- * String specifier:
- *      PUB_S_SRP: Use this in the format string when trying to log string and do not want it to be redacted.
- *      PRI_S_SRP: Use this when trying to log string and redact it to a hash string.
- *      Usage:
- *          INFO("Public string: " PUB_S_SRP, ", private string: " PRI_S_SRP, string_ptr, string_ptr);
+ *          SRP_PRAGMA_WITH_STRINGIZED_ARGUMENT(clang diagnostic ignored "-Wpadded")
  *
- * DNS name (with dns_label_t type) specifier:
- *      DNS_NAME_GEN_SRP: Always call this before logging DNS name.
- *      PUB_DNS_NAME_SRP: Use this in the format string when trying to log DNS name and do not want it to be redacted.
- *      PRI_DNS_NAME_SRP: Use this in the format string when trying to log DNS name and redact it to a hash string.
- *      DNS_NAME_PARAM_SRP: Always use DNS_NAME_PARAM_SRP in the paramter list.
- *      Usage:
- *          DNS_NAME_GEN_SRP(dns_name_ptr, dns_name_buf);
- *          INFO("Public DNS name: " PUB_DNS_NAME_SRP, ", private DNS name: " PRI_DNS_NAME_SRP,
- *              DNS_NAME_PARAM_SRP(dns_name_ptr, dns_name_buf), DNS_NAME_PARAM_SRP(dns_name_ptr, dns_name_buf));
+ *      turns into
  *
- * IPv4 address specifier (with in_addr * type or a pointer to uint8_t[4]):
- *      IPv4_ADDR_GEN_SRP: Always call this before logging IPv4 address.
- *      PUB_IPv4_ADDR_SRP: Use this in the format string when trying to log IPv4 address and do not want it to be
- *                         redacted.
- *      PRI_IPv4_ADDR_SRP: Use this in the format string when trying to log IPv4 address and redact it to a hash string.
- *      IPv4_ADDR_PARAM_SRP: Always use IPv4_ADDR_PARAM_SRP in the paramter list.
- *      Usage:
- *          IPv4_ADDR_GEN_SRP(in_addr_ptr_1, in_addr_buf_1);
- *          IPv4_ADDR_GEN_SRP(in_addr_ptr_2, in_addr_buf_2);
- *          INFO("Public IPv4 address: " PUB_IPv4_ADDR_SRP, ", private IPv4 address: " PRI_IPv4_ADDR_SRP,
- *              IPv4_ADDR_PARAM_SRP(in_addr_ptr_1, in_addr_buf_1), IPv4_ADDR_PARAM_SRP(in_addr_ptr_2, in_addr_buf_2));
+ *          _Pragma("clang diagnostic ignored \"-Wpadded\"")
  *
- * IPv6 address specifier (with in6_addr * type or a pointer to uint8_t[16]):
- *      IPv6_ADDR_GEN_SRP: Always call this before logging IPv6 address.
- *      PUB_IPv6_ADDR_SRP: Use this in the format string when trying to log IPv6 address and do not want it to be
- *                         redacted.
- *      PRI_IPv6_ADDR_SRP: Use this in the format string when trying to log IPv6 address and redact it to a hash string.
- *      IPv6_ADDR_PARAM_SRP: Always use IPv6_ADDR_PARAM_SRP in the paramter list.
- *      Usage:
- *          IPv6_ADDR_GEN_SRP(in6_addr_ptr_1, in6_addr_buf_1);
- *          IPv6_ADDR_GEN_SRP(in6_addr_ptr_2, in6_addr_buf_2);
- *          INFO("Public IPv6 address: " PUB_IPv6_ADDR_SRP, ", private IPv6 address: " PRI_IPv6_ADDR_SRP,
- *              IPv6_ADDR_PARAM_SRP(in6_addr_ptr_1, in6_addr_buf_1),
- *              IPv6_ADDR_PARAM_SRP(in6_addr_ptr_2, in6_addr_buf_2));
- *
- * Segmented IPv6  address specifier (with in6_addr * type or a pointer to uint8_t[16]):
- *      SEGMENTED_IPv6_ADDR_GEN_SRP: Always call this before logging segmented IPv6 address.
- *      PUB_SEGMENTED_IPv6_ADDR_SRP: Use this in the format string when trying to log segmented IPv6 address and do not
- *                                   want it to be redacted.
- *      PRI_SEGMENTED_IPv6_ADDR_SRP: Use this in the format string when trying to log segmented IPv6 address and redact
- *                                   it to a hash string.
- *      SEGMENTED_IPv6_ADDR_PARAM_SRP: Always use SEGMENTED_IPv6_ADDR_PARAM_SRP in the paramter list.
- *      Usage:
- *          SEGMENTED_IPv6_ADDR_GEN_SRP(in6_addr_ptr_1, in6_addr_buf_1);
- *          SEGMENTED_IPv6_ADDR_GEN_SRP(in6_addr_ptr_2, in6_addr_buf_2);
- *          INFO("Public IPv6 address: " PUB_SEGMENTED_IPv6_ADDR_SRP, ", private IPv6 address: "
- *               PRI_SEGMENTED_IPv6_ADDR_SRP, SEGMENTED_IPv6_ADDR_PARAM_SRP(in6_addr_ptr_1, in6_addr_buf_1),
- *               SEGMENTED_IPv6_ADDR_PARAM_SRP(in6_addr_ptr_2, in6_addr_buf_2));
- *      Note:
- *          Segmented IPv6 is prefered when logging IPv6 address in SRP, because the address is divided to: 48 bit
- *          prefix, 16 bit subnet, 64 bit host, which makes it easier to match the prefix even when log redaction is
- *          turned on and the address is hashed to a string.
- *
- * IPv6 prefix specifier (with a pointer to uint8_t[] array):
- *      IPv6_PREFIX_GEN_SRP: Always call this before logging IPv6 prefix (which is also segmented).
- *      PUB_IPv6_PREFIX_SRP: Use this in the format string when trying to log IPv6 prefix and do not want it to be
- *                           redacted.
- *      PRI_IPv6_PREFIX_SRP: Use this in the format string when trying to log IPv6 prefix and redact it to a hash
- *                           string.
- *      IPv6_PREFIX_PARAM_SRP: Always use IPv6_PREFIX_PARAM_SRP in the paramter list.
- *      Usage:
- *          IPv6_PREFIX_GEN_SRP(in6_prefix_ptr_1, sizeof(in6_prefix_1), in6_prefix_buf_1);
- *          IPv6_PREFIX_GEN_SRP(in6_prefix_ptr_2, sizeof(in6_prefix_2), in6_prefix_buf_2);
- *          INFO("Public IPv6 prefix: " PUB_IPv6_PREFIX_SRP, ", private IPv6 prefix: " PRI_IPv6_PREFIX_SRP,
- *              IPv6_PREFIX_PARAM_SRP(in6_prefix_buf_1), IPv6_PREFIX_PARAM_SRP(in6_prefix_buf_2));
- *
- * Mac address specifier (with a pointer to uint8_t[6] array):
- *      PUB_MAC_ADDR_SRP: Use this in the format string when trying to log Mac address and do not want it to be
- *                        redacted.
- *      PRI_MAC_ADDR_SRP: Use this in the format string when trying to log Mac address and redact it to a hash string.
- *      MAC_ADDR_PARAM_SRP: Always use MAC_ADDR_PARAM_SRP in the paramter list.
- *      Usage:
- *          INFO("Public MAC address: " PUB_MAC_ADDR_SRP, ", private MAC address: " PRI_MAC_ADDR_SRP,
- *              MAC_ADDR_PARAM_SRP(mac_addr), MAC_ADDR_PARAM_SRP(mac_addr));
+ *      See <https://gcc.gnu.org/onlinedocs/cpp/Pragmas.html>.
  */
+#define SRP_PRAGMA_WITH_STRINGIZED_ARGUMENT(ARG)    _Pragma(#ARG)
 
-// Helper macro to display if the correspoding IPv6 is ULA (Unique Local Address), LUA (Link Local Address)
-// or GUA (Global Unicast Address).
-// ULA starts with FC00::/7.
-// LUA starts with fe80::/10.
-// GUA starts with 2000::/3.
-#define ADDRESS_RANGE_STR(ADDR) ( \
-                                    ((ADDR)[0] & 0xFE) == 0xFC ? \
-                                        " (ULA)" : \
-                                        ( \
-                                            ( ((ADDR)[0] == 0xFE) && ((uint8_t)(ADDR)[1] & 0xC0) == 0x80 ) ? \
-                                                " (LUA)" : \
-                                                ( ((ADDR)[0] & 0xE0) == 0x20 ? " (GUA)" : "" ) \
-                                        ) \
-                                )
-
-// Logging macros
-#if OS_LOG_ENABLED
-    // Define log specifier
-    // String
-    #define PUB_S_SRP "%{public}s"
-    #define PRI_S_SRP "%{private, mask.hash}s"
-    // DNS name, when the pointer to DNS name is NULL, <NULL> will be logged.
-    #define DNS_NAME_GEN_SRP(NAME, BUF_NAME) \
-        char BUF_NAME[DNS_MAX_NAME_SIZE_ESCAPED + 1]; \
-        if (NAME != NULL) { \
-            dns_name_print(NAME, BUF_NAME, sizeof(BUF_NAME)); \
-        } else { \
-            strncpy(BUF_NAME, "<null>", sizeof("<null>") < sizeof(BUF_NAME) ? sizeof("<null>") : sizeof(BUF_NAME)); \
-        }
-    #define PUB_DNS_NAME_SRP PUB_S_SRP
-    #define PRI_DNS_NAME_SRP PRI_S_SRP
-    #define DNS_NAME_PARAM_SRP(NAME, BUF) (BUF)
-    // IP address
-    // IPv4
-    #define IPv4_ADDR_GEN_SRP(ADDR, BUF_NAME) do {} while(0)
-    #define PUB_IPv4_ADDR_SRP "%{public, network:in_addr}.4P"
-    #define PRI_IPv4_ADDR_SRP "%{private, mask.hash, network:in_addr}.4P"
-    #define IPv4_ADDR_PARAM_SRP(ADDR, BUF) ((uint8_t *)ADDR)
-    // IPv6
-    #define IPv6_ADDR_GEN_SRP(ADDR, BUF_NAME) do {} while(0)
-    #define PUB_IPv6_ADDR_SRP "%{public, network:in6_addr}.16P%{public}s"
-    #define PRI_IPv6_ADDR_SRP "%{private, mask.hash, network:in6_addr}.16P%{public}s"
-    #define IPv6_ADDR_PARAM_SRP(ADDR, BUF) ((uint8_t *)ADDR), ADDRESS_RANGE_STR((uint8_t *)ADDR)
-    // Segmented IPv6
-    // Subnet part can always be public.
-    #define SEGMENTED_IPv6_ADDR_GEN_SRP(ADDR, BUF_NAME) do {} while(0)
-    #define PUB_SEGMENTED_IPv6_ADDR_SRP "{%{public, srp:in6_addr_segment}.6P%{public}s, " \
-                                            "%{public, srp:in6_addr_segment}.2P, " \
-                                            "%{public, srp:in6_addr_segment}.8P}"
-    #define PRI_SEGMENTED_IPv6_ADDR_SRP "{%{private, mask.hash, srp:in6_addr_segment}.6P%{public}s, " \
-                                            "%{public, mask.hash, srp:in6_addr_segment}.2P, " \
-                                            "%{private, mask.hash, srp:in6_addr_segment}.8P}"
-    #define SEGMENTED_IPv6_ADDR_PARAM_SRP(ADDR, BUF) ((uint8_t *)(ADDR)), ADDRESS_RANGE_STR((uint8_t *)ADDR), \
-                                                        ((uint8_t *)(ADDR) + 6), ((uint8_t *)(ADDR) + 8)
-    // MAC address
-    #define PUB_MAC_ADDR_SRP "%{public, srp:mac_addr}.6P"
-    #define PRI_MAC_ADDR_SRP "%{private, mask.hash, srp:mac_addr}.6P"
-    #define MAC_ADDR_PARAM_SRP(ADDR) ((uint8_t *)ADDR)
-
-#else // ifdef OS_LOG_ENABLED
-    // When os_log is not available, all logs would be public.
-    // Define log specifier
-    // String
-    #define PUB_S_SRP "%s"
-    #define PRI_S_SRP PUB_S_SRP
-    // DNS name, when the pointer to DNS name is NULL, <NULL> will be logged.
-    #define DNS_NAME_GEN_SRP(NAME, BUF_NAME) \
-        char BUF_NAME[DNS_MAX_NAME_SIZE_ESCAPED + 1]; \
-        if (NAME != NULL) { \
-            dns_name_print(NAME, BUF_NAME, sizeof(BUF_NAME)); \
-        } else { \
-            strncpy(BUF_NAME, "<null>", sizeof("<null>") < sizeof(BUF_NAME) ? sizeof("<null>") : sizeof(BUF_NAME)); \
-        }
-    #define PUB_DNS_NAME_SRP "%s"
-    #define PRI_DNS_NAME_SRP PUB_DNS_NAME_SRP
-    #define DNS_NAME_PARAM_SRP(NAME, BUF) (BUF)
-    // IP address
-    // IPv4
-    #define IPv4_ADDR_GEN_SRP(ADDR, BUF_NAME) char BUF_NAME[INET_ADDRSTRLEN]; \
-                                                    inet_ntop(AF_INET, ((uint8_t *)ADDR), BUF_NAME, sizeof(BUF_NAME))
-    #define PUB_IPv4_ADDR_SRP "%s"
-    #define PRI_IPv4_ADDR_SRP PUB_IPv4_ADDR_SRP
-    #define IPv4_ADDR_PARAM_SRP(ADDR, BUF) (BUF)
-    // IPv6
-    #define IPv6_ADDR_GEN_SRP(ADDR, BUF_NAME) char BUF_NAME[INET6_ADDRSTRLEN]; \
-                                                    inet_ntop(AF_INET6, ((uint8_t *)ADDR), BUF_NAME, sizeof(BUF_NAME))
-    #define PUB_IPv6_ADDR_SRP "%s%s"
-    #define PRI_IPv6_ADDR_SRP PUB_IPv6_ADDR_SRP
-    #define IPv6_ADDR_PARAM_SRP(ADDR, BUF) (BUF), ADDRESS_RANGE_STR((uint8_t *)ADDR)
-    // Segmented IPv6
-    #define SEGMENTED_IPv6_ADDR_GEN_SRP(ADDR, BUF_NAME) IPv6_ADDR_GEN_SRP(ADDR, BUF_NAME)
-
-    #define PUB_SEGMENTED_IPv6_ADDR_SRP PUB_IPv6_ADDR_SRP
-    #define PRI_SEGMENTED_IPv6_ADDR_SRP PRI_IPv6_ADDR_SRP
-    #define SEGMENTED_IPv6_ADDR_PARAM_SRP(ADDR, BUF) IPv6_ADDR_PARAM_SRP(ADDR, BUF)
-    // MAC address
-    #define PUB_MAC_ADDR_SRP "%02x:%02x:%02x:%02x:%02x:%02x"
-    #define PRI_MAC_ADDR_SRP PUB_MAC_ADDR_SRP
-    #define MAC_ADDR_PARAM_SRP(ADDR) ((uint8_t *)ADDR)[0], ((uint8_t *)ADDR)[1], ((uint8_t *)ADDR)[2], \
-                                        ((uint8_t *)ADDR)[3], ((uint8_t *)ADDR)[4], ((uint8_t *)ADDR)[5]
-
-#endif // ifdef OS_LOG_ENABLED
-
-// IPv6 ULA 48-bit prefix
-#define IPv6_PREFIX_GEN_SRP(PREFIX, PREFIX_LEN, BUF_NAME) \
-    struct in6_addr _in6_addr_##BUF_NAME##_full_addr = {0}; \
-    memcpy(_in6_addr_##BUF_NAME##_full_addr.s6_addr, (PREFIX), \
-        MIN(sizeof(_in6_addr_##BUF_NAME##_full_addr.s6_addr), (PREFIX_LEN))); \
-    SEGMENTED_IPv6_ADDR_GEN_SRP(_in6_addr_##BUF_NAME##_full_addr.s6_addr, BUF_NAME);
-#define PUB_IPv6_PREFIX_SRP PUB_SEGMENTED_IPv6_ADDR_SRP
-#define PRI_IPv6_PREFIX_SRP PRI_SEGMENTED_IPv6_ADDR_SRP
-#define IPv6_PREFIX_PARAM_SRP(BUF_NAME) SEGMENTED_IPv6_ADDR_PARAM_SRP(_in6_addr_##BUF_NAME##_full_addr.s6_addr, \
-                                            BUF_NAME)
-
-//======================================================================================================================
-
-#pragma clang diagnostic pop
-
-#ifdef DEBUG_VERBOSE
-#ifdef __clang_analyzer__
-#define RELEASE_BASE(x, finalize, file, line) \
-    finalize(x)
+/*!
+ *    @brief
+ *        For Clang, starts ignoring the specified warning diagnostic flag.
+ *
+ *    @param WARNING
+ *        The warning diagnostic flag.
+ *
+ *    @discussion
+ *        Use SRP_CLANG_TREAT_WARNING_AS_ERROR_END() to undo the effect of this macro.
+ */
+#if SRP_COMPILER_IS_CLANG()
+#   define SRP_CLANG_TREAT_WARNING_AS_ERROR_BEGIN(WARNING) \
+        _Pragma("clang diagnostic push")                    \
+        SRP_PRAGMA_WITH_STRINGIZED_ARGUMENT(clang diagnostic error #WARNING)
 #else
-#define RELEASE_BASE(x, finalize, file, line)                                 \
-    do {                                                                      \
-        INFO("ALLOC: release at %2.2d: %p (%10s): %s:%d",                     \
-             (x)->ref_count, (void *)(x), # x, strrchr(file, '/') + 1, line); \
-        --(x)->ref_count;                                                     \
-        if ((x)->ref_count == 0) {                                            \
-            INFO("ALLOC:      finalize: %p (%10s): %s:%d",                    \
-                 (void *)(x), # x, strrchr(file, '/') + 1, line);             \
-            finalize(x);                                                      \
-        }                                                                     \
+#   define SRP_CLANG_TREAT_WARNING_AS_ERROR_BEGIN(WARNING)
+#endif
+
+/*!
+ *    @brief
+ *        Use to undo the effect of a previous SRP_CLANG_TREAT_WARNING_AS_ERROR_BEGIN().
+ */
+#if SRP_COMPILER_IS_CLANG()
+#   define SRP_CLANG_TREAT_WARNING_AS_ERROR_END()    _Pragma("clang diagnostic pop")
+#else
+#   define SRP_CLANG_TREAT_WARNING_AS_ERROR_END()
+#endif
+
+/*!
+ *  @brief
+ *      For Clang, starts ignoring the specified warning diagnostic flag.
+ *
+ *  @param WARNING
+ *      The warning diagnostic flag.
+ *
+ *  @discussion
+ *      Use SRP_CLANG_IGNORE_WARNING_END() to undo the effect of this macro.
+ */
+#if SRP_COMPILER_IS_CLANG()
+#   define SRP_CLANG_IGNORE_WARNING_BEGIN(WARNING)                              \
+        _Pragma("clang diagnostic push")                                        \
+        SRP_PRAGMA_WITH_STRINGIZED_ARGUMENT(clang diagnostic ignored #WARNING)
+#else
+	#define SRP_CLANG_IGNORE_WARNING_BEGIN(WARNING)
+#endif
+
+/*!
+ *	@brief
+ *		Use to undo the effect of a previous MDNS_CLANG_IGNORE_WARNING_BEGIN().
+ */
+#if SRP_COMPILER_IS_CLANG()
+	#define SRP_CLANG_IGNORE_WARNING_END()	_Pragma("clang diagnostic pop")
+#else
+	#define SRP_CLANG_IGNORE_WARNING_END()
+#endif
+
+/*!
+ *  @brief
+ *      Declares an array of bytes that is meant to be used as explicit padding at the end of a struct.
+ *
+ *  @param BYTE_COUNT
+ *      The size of the array in number of bytes.
+ *
+ *  @discussion
+ *      This explicit padding is meant to be used as the final member variable of a struct to eliminate the
+ *      -Wpadded warning about a struct's overall size being implicitly padded up to an alignment boundary.
+ *      In other words, in place of such implicit padding, use this explicit padding instead.
+ */
+#define SRP_STRUCT_PAD(BYTE_COUNT)                      \
+    SRP_CLANG_IGNORE_WARNING_BEGIN(-Wzero-length-array) \
+    char _srp_unused_padding[(BYTE_COUNT)]              \
+    SRP_CLANG_IGNORE_WARNING_END()
+
+/*!
+ *  @brief
+ *      Like SRP_STRUCT_PAD(), except that the amount of padding is specified for 64-bit and 32-bit platforms.
+ *
+ *  @param BYTE_COUNT_64
+ *      The amount of padding in number of bytes to use on 64-bit platforms.
+ *
+ *  @param BYTE_COUNT_32
+ *      The amount of padding in number of bytes to use on 32-bit platforms.
+ *
+ *  @discussion
+ *      This macro assumes that pointers on 64-bit platforms are eight bytes in size and that pointers on 32-bit
+ *      platforms are four bytes in size.
+ *
+ *      If the size of a pointer is something other than eight or four bytes, then a compiler error will occur.
+ */
+#define SRP_STRUCT_PAD_64_32(BYTE_COUNT_64, BYTE_COUNT_32)  \
+    SRP_STRUCT_PAD(                                         \
+        (sizeof(void *) == 8) ? BYTE_COUNT_64 :             \
+        (sizeof(void *) == 4) ? BYTE_COUNT_32 : -1          \
+    )
+
+#include "srp-log.h"                // For log functions
+
+#ifdef SRP_TEST_SERVER
+void srp_log_ref_reset(void);
+#endif
+bool srp_log_ref_check(void *x, const char *object_type, const char *file, int line, bool fault);
+void srp_log_ref_final(void *x, unsigned ref_count, const char *object_type, const char *file, int line);
+
+#define SRP_OBJ_REF_COUNT_LIMIT    10000
+
+#ifdef __clang__
+#define FILE_TRIM(x) (strrchr(x, '/') + 1)
+#else
+#define FILE_TRIM(x) (x)
+#endif
+
+#ifdef THREAD_DEVKIT_ADK
+#define FINALIZED(x)
+#define CREATED(x)
+#else
+#define FINALIZED(x) ((x)++)
+#define CREATED(x) ((x)++)
+#endif // THREAD_DEVKIT_ADK
+
+
+#ifdef __clang_analyzer__
+#define OBJECT_TYPE(x) typedef struct x x##_t; void srp_##x##_release(x##_t *obj); void srp_##x##_retain(x##_t *obj);
+#define NW_OBJECT_TYPE(x)
+#include "object-types.h"
+#undef OBJECT_TYPE
+#undef NW_OBJECT_TYPE
+#define RELEASE_BASE(x, object_type, check, final, file, line) srp_##object_type##_release(x)
+#define RETAIN_BASE(x, object_type, final, file, line)  srp_##object_type##_retain(x)
+#else
+#define RELEASE_BASE(x, object_type, check, final, file, line) do {               \
+        if ((x) != NULL && check(x, #object_type, file, line, true)) {            \
+            UNUSED int ref_count = (x)->ref_count - 1;                            \
+            if ((x)->ref_count == 0) {                                            \
+                FAULT("ALLOC: release after finalize at %2.2d: %p (%10s): %s:%d", \
+                      (x)->ref_count, (void *)(x), # x, FILE_TRIM(file), line);   \
+                abort();                                                          \
+            } else if ((x)->ref_count > SRP_OBJ_REF_COUNT_LIMIT) {                \
+                FAULT("ALLOC: release at %2.2d: %p (%10s): %s:%d",                \
+                      (x)->ref_count, (void *)(x), # x, FILE_TRIM(file), line);   \
+                abort();                                                          \
+            } else {                                                              \
+                INFO("ALLOC: release at %2.2d: %p (%10s): %s:%d",                 \
+                     (x)->ref_count, (void *)(x), # x, FILE_TRIM(file), line);    \
+                --(x)->ref_count;                                                 \
+                if ((x)->ref_count == 0) {                                        \
+                    INFO("ALLOC:      finalize: %p (%10s): %s:%d",                \
+                         (void *)(x), # x, FILE_TRIM(file), line);                \
+                    FINALIZED(object_type##_finalized);                           \
+                    object_type##_finalize(x);                                    \
+                }                                                                 \
+            }                                                                     \
+            final(x, ref_count, #object_type, file, line);                        \
+        }                                                                         \
+    } while (0)
+
+#define RETAIN_BASE(x, object_type, final, file, line) do {                       \
+        if ((x) != NULL) {                                                        \
+            INFO("ALLOC:  retain at %2.2d: %p (%10s): %s:%d",                     \
+                 (x)->ref_count, (void *)(x), # x, FILE_TRIM(file), line);        \
+            if ((x)->ref_count == 0) {                                            \
+               CREATED(object_type##_created);                                    \
+            }                                                                     \
+            ++((x)->ref_count);                                                   \
+            if ((x)->ref_count > SRP_OBJ_REF_COUNT_LIMIT) {                       \
+                FAULT("ALLOC: retain at %2.2d: %p (%10s): %s:%d",                 \
+                      (x)->ref_count, (void *)(x), # x, FILE_TRIM(file), line);   \
+                abort();                                                          \
+            }                                                                     \
+            final(x, (x)->ref_count, #object_type, file, line);                    \
+        }                                                                         \
     } while (0)
 #endif // __clang_analyzer__
-#define RETAIN_BASE(x, file, line)                                            \
-    do {                                                                      \
-        INFO("ALLOC:  retain at %2.2d: %p (%10s): %s:%d",                     \
-             (x)->ref_count, (void *)(x), # x, strrchr(file, '/') + 1, line); \
-        ++(x)->ref_count;                                                     \
-    } while (0)
-#define RELEASE(x, finalize) RELEASE_BASE(x, finalize, file, line)
-#define RETAIN(x) RETAIN_BASE(x, file, line)
-#define RELEASE_HERE(x, finalize) RELEASE_BASE(x, finalize, __FILE__, __LINE__)
-#define RETAIN_HERE(x) RETAIN_BASE(x, __FILE__, __LINE__)
-#else
-#ifdef __clang_analyzer__
-#define RELEASE(x, finalize) finalize(x)
-#define RELEASE_HERE(x, finalize) finalize(x)
-#define RETAIN(x)
-#define RETAIN_HERE(x)
-#else
-#define RELEASE(x, finalize) do {    \
-        if (--(x)->ref_count == 0) { \
-            finalize(x);             \
-            (void)file; (void)line;  \
-        }                            \
-    } while (0)
-#define RETAIN(x) do {          \
-        (x)->ref_count++;       \
-        (void)file; (void)line; \
-    } while (0)
-#define RELEASE_HERE(x, finalize) do {    \
-        if (--(x)->ref_count == 0) {      \
-            finalize(x);                  \
-        }                                 \
-    } while (0)
-#define RETAIN_HERE(x) ((x)->ref_count++)
-#endif
-#endif // DEBUG_VERBOSE
+#define RELEASE_NOTHING(x, object_type, file, line, fault) true
+#define RELEASE(x, object_type) RELEASE_BASE(x, object_type, RELEASE_NOTHING, RELEASE_NOTHING, file, line)
+#define RETAIN(x, object_type) RETAIN_BASE(x, object_type, RELEASE_NOTHING, file, line)
+#define RELEASE_HERE(x, object_type) RELEASE_BASE(x, object_type, RELEASE_NOTHING, RELEASE_NOTHING, __FILE__, __LINE__)
+#define RETAIN_HERE(x, object_type) RETAIN_BASE(x, object_type, RELEASE_NOTHING, __FILE__, __LINE__)
+#define RELEASE_LOG(x, object_type) RELEASE_BASE(x, object_type, srp_log_ref_check, srp_log_ref_final, file, line)
+#define RETAIN_LOG(x, object_type) RETAIN_BASE(x, object_type, srp_log_ref_final, file, line)
+#define RELEASE_HERE_LOG(x, object_type) RELEASE_BASE(x, object_type, srp_log_ref_check, srp_log_ref_final, __FILE__, __LINE__)
+#define RETAIN_HERE_LOG(x, object_type) RETAIN_BASE(x, object_type, srp_log_ref_final, __FILE__, __LINE__)
 
 #define THREAD_ENTERPRISE_NUMBER ((uint64_t)44970)
+#define THREAD_SRP_SERVER_ANYCAST_OPTION 0x5c
 #define THREAD_SRP_SERVER_OPTION 0x5d
 #define THREAD_PREF_ID_OPTION    0x9d
+#define APPLE_ENTERPRISE_NUMBER ((uint64_t)63)
 
 #define IS_SRP_SERVICE(service) \
     ((cti_service)->enterprise_number == THREAD_ENTERPRISE_NUMBER &&    \
      (cti_service)->service_type == THREAD_SRP_SERVER_OPTION &&         \
      (cti_service)->service_version == 1 &&                             \
      (cti_service)->server_length == 18)
+#define IS_SRP_ANYCAST_SERVICE(service) \
+    ((cti_service)->enterprise_number == THREAD_ENTERPRISE_NUMBER &&    \
+     (cti_service)->service_type == THREAD_SRP_SERVER_ANYCAST_OPTION && \
+     (cti_service)->service_version == 1 &&                             \
+     (cti_service)->service_length == 2)
 #define IS_PREF_ID_SERVICE(service) \
     ((cti_service)->enterprise_number == THREAD_ENTERPRISE_NUMBER &&    \
      (cti_service)->service_type == THREAD_PREF_ID_OPTION &&            \
      (cti_service)->service_version == 1 &&                             \
      (cti_service)->server_length == 9)
-
+#define IS_APPLE_FLAG_SERVICE(service) \
+    ((cti_service)->enterprise_number == APPLE_ENTERPRISE_NUMBER &&    \
+     (cti_service)->service_type == THREAD_APPLE_BR_SIGNAL &&          \
+     (cti_service)->service_version == 1 &&                            \
+     (cti_service)->server_length == 0)
 #ifdef MALLOC_DEBUG_LOGGING
 void *debug_malloc(size_t len, const char *file, int line);
 void *debug_calloc(size_t count, size_t len, const char *file, int line);
@@ -489,6 +312,237 @@ void debug_free(void *p, const char *file, int line);
 #endif
 
 typedef struct srp_key srp_key_t;
+
+// This function compares two IPv6 prefixes, up to the specified prefix length (in bytes).
+// return: -1 if prefix_a < prefix_b
+//          0 if prefix_a == prefix_b
+//          1 if prefix_a > prefix_b.
+static inline int
+in6prefix_compare(const struct in6_addr *prefix_a, const struct in6_addr *prefix_b, size_t len)
+{
+    return memcmp(prefix_a, prefix_b, len);
+}
+
+// This function compares two full IPv6 addresses.
+// return: -1 if addr_a < addr_b
+//          0 if addr_a == addr_b
+//          1 if addr_a > addr_b.
+static inline int
+in6addr_compare(const struct in6_addr *addr_a, const struct in6_addr *addr_b)
+{
+    return in6prefix_compare(addr_a, addr_b, sizeof (*addr_a));
+}
+
+// This function copies the data into a, up to len bytes or sizeof(*a), whichever is less.
+// if there are uninitialized bytes remaining in a, sets those to zero.
+static inline void
+in6prefix_copy_from_data(struct in6_addr *prefix, const uint8_t *data, size_t len)
+{
+    size_t copy_len = sizeof(*prefix) < len ? sizeof(*prefix): len;
+    if (copy_len > 0) {
+        memcpy(prefix, data, copy_len);
+    }
+    if (copy_len != sizeof(*prefix)) {
+        memset((char *)prefix + copy_len, 0, sizeof(*prefix) - copy_len);
+    }
+}
+
+// This function copies prefix src, into prefix dst, up to len bytes.
+static inline void
+in6prefix_copy(struct in6_addr *dst, const struct in6_addr *src, size_t len)
+{
+    in6prefix_copy_from_data(dst, (const uint8_t*)src, len);
+}
+
+// This function copies full IPv6 address src into dst.
+static inline void
+in6addr_copy(struct in6_addr *dst, const struct in6_addr *src)
+{
+    memcpy(dst, src, sizeof(*dst));
+}
+
+// This function zeros the full IPv6 address
+static inline void
+in6addr_zero(struct in6_addr *addr)
+{
+    memset(addr, 0, sizeof(*addr));
+}
+
+
+/*!
+ *  @brief
+ *      Check the required condition, if the required condition is not met go to the label specified.
+ *
+ *  @param ASSERTION
+ *      The condition that must be met before continue.
+ *
+ *  @param EXCEPTION_LABEL
+ *      The label to go to when the required condition ASSERTION is not met.
+ *
+ *  @param ACTION
+ *      The extra action to take before go to the EXCEPTION_LABEL label when ASSERTION is not met.
+ *
+ *  @discussion
+ *      Example:
+ *      require_action_quiet(
+ *          foo == NULL, // required to be true
+ *          exit, // if not met goto label
+ *          ret = -1;  ERROR("foo should not be NULL") // before exiting
+ *      ) ;
+ */
+#ifndef require_action_quiet
+    #define require_action_quiet(ASSERTION, EXCEPTION_LABEL, ACTION)    \
+        do {                                                            \
+            if (__builtin_expect(!(ASSERTION), 0))                      \
+            {                                                           \
+                {                                                       \
+                    ACTION;                                             \
+                }                                                       \
+                goto EXCEPTION_LABEL;                                   \
+            }                                                           \
+        } while(0)
+#endif
+
+/**
+ *  @brief
+ *      A macro that checks an assertion and jumps to an exception label if the assertion fails.
+ *
+ *  @param ASSERTION
+ *      The condition that must evaluate to true (non-zero) for the macro to proceed normally.
+ *
+ *  @param EXCEPTION_LABEL
+ *      A label in the current scope to which control will jump if the assertion fails.
+ */
+#ifndef require_quiet
+    #define require_quiet(ASSERTION, EXCEPTION_LABEL)                   \
+        do {                                                            \
+            if (__builtin_expect(!(ASSERTION), 0))                      \
+            {                                                           \
+                goto EXCEPTION_LABEL;                                   \
+            }                                                           \
+        } while(0)
+#endif
+
+/**
+ *  @brief
+ *      Checks if an error code is zero and jumps to the provided `EXCEPTION_LABEL` if not.
+ *
+ *  @param ERR
+ *      An error code that must be zero for the condition to pass.
+ *
+ *  @param EXCEPTION_LABEL
+ *      The label to jump to in case of a non-zero error code.
+ */
+#define srp_require_noerr(ERR, EXCEPTION_LABEL) \
+    require_quiet(((ERR) == 0), EXCEPTION_LABEL)
+
+/*!
+ *    @brief
+ *        Returns from the current function if an expression evaluates to false.
+ *
+ *    @param EXPRESSION
+ *        The expression.
+ */
+#define srp_require_return(EXPRESSION)  \
+    do {                                \
+        if (!(EXPRESSION)) {            \
+            return;                     \
+        }                               \
+    } while (0)
+
+/*!
+ *  @brief
+ *      Check the required condition, if the required condition is not met go to the label specified.
+ *
+ *  @param ASSERTION
+ *      The condition that must be met before continue.
+ *
+ *  @param EXCEPTION_LABEL
+ *      The label to go to when the required condition ASSERTION is not met.
+ *
+ *  @param ACTION
+ *      The extra action to take before go to the EXCEPTION_LABEL label when ASSERTION is not met.
+ *
+ *  @discussion
+ *      Example:
+ *      require_action(
+ *          foo == NULL, // required to be true
+ *          exit, // if not met goto label
+ *          ret = -1;  ERROR("foo should not be NULL") // before exiting
+ *      ) ;
+ */
+#ifndef require_action
+    #define require_action(ASSERTION, EXCEPTION_LABEL, ACTION)    \
+        do {                                                            \
+            if (__builtin_expect(!(ASSERTION), 0))                      \
+            {                                                           \
+                {                                                       \
+                    ACTION;                                             \
+                }                                                       \
+                goto EXCEPTION_LABEL;                                   \
+            }                                                           \
+        } while(0)
+#endif // #ifndef require_action
+
+/*!
+ *    @brief
+ *        Assigns a value to a variable if the variable's address isn't NULL.
+ *
+ *    @param VARIABLE_ADDR
+ *        The variable's address.
+ *
+ *    @param VALUE
+ *        The value.
+ */
+#define srp_assign(VARIABLE_ADDR, VALUE)    \
+    do {                                    \
+        if (VARIABLE_ADDR) {                \
+            *(VARIABLE_ADDR) = (VALUE);     \
+        }                                   \
+    } while (0)
+
+/*!
+ *  @brief
+ *      Check the required condition, if the required condition is not met, do the ACTION. It is usually used as DEBUG macro.
+ *
+ *  @param ASSERTION
+ *      The condition that must be met before continue.
+ *
+ *  @param ACTION
+ *      The extra action to take when ASSERTION is not met.
+ *
+ *  @discussion
+ *      Example:
+ *      verify_action(
+ *          foo == NULL, // required to be true
+ *          ERROR("foo should not be NULL")  // action to take if required is false
+ *      ) ;
+ */
+#undef verify_action
+#define verify_action(ASSERTION, ACTION)                                \
+    if (__builtin_expect(!(ASSERTION), 0)) {                            \
+        ACTION;                                                         \
+    }                                                                   \
+    else do {} while (0)
+
+// Print true or false based on boolean value:
+    static inline const char *bool_str(bool tf) {
+        if (tf) return "true";
+        return "false";
+    }
+
+
+#ifdef __cplusplus
+} // extern "C"
+#endif
+
+#ifndef THREAD_DEVKIT_ADK
+// Object type external definitions
+#define OBJECT_TYPE(x) extern int x##_created, x##_finalized, old_##x##_created, old_##x##_finalized;
+#define NW_OBJECT_TYPE(x) OBJECT_TYPE(x)
+#include "object-types.h"
+#endif // !THREAD_DEVKIT_ADK
+
 #endif // __SRP_H
 
 // Local Variables:

@@ -18,12 +18,30 @@
  */
 
 #include "srp.h"
+#if defined(THREAD_DEVKIT_ADK) || defined(LINUX)
+#include "../mDNSShared/dns_sd.h"
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 typedef void (*srp_hostname_conflict_callback_t)(const char *NONNULL hostname);
 typedef void (*srp_wakeup_callback_t)(void *NONNULL state);
 typedef void (*srp_datagram_callback_t)(void *NONNULL state, void *NONNULL message, size_t message_length);
+typedef struct client_state client_state_t;
+typedef struct dns_wire dns_wire_t;
 
 // The below functions provide a way for the host to inform the SRP service of the state of the network.
+
+// For testing
+client_state_t *NULLABLE srp_client_get_current(void);
+void srp_client_set_current(client_state_t *NONNULL new_client);
+dns_wire_t *NULLABLE srp_client_generate_update(client_state_t *NONNULL client,
+                                                uint32_t update_lease_time, uint32_t update_key_lease_time,
+                                                size_t *NONNULL p_length, dns_wire_t *NULLABLE in_wire,
+                                                uint32_t serial, bool removing);
+int srp_host_key_reset_for_client(client_state_t *NONNULL client);
 
 // Call this before calling anything else.   Context will be passed back whenever the srp code
 // calls any of the host functions.
@@ -51,12 +69,12 @@ int srp_add_server_address(const uint8_t *NONNULL port, uint16_t rrtype, const u
 // If the hostname is changed by the callback, then it is used immediately on return from the callback;
 // if the hostname is changed in any other situation, nothing is done with the new name until
 // srp_network_state_stable() is called.
-int srp_set_hostname(const char *NONNULL hostname, srp_hostname_conflict_callback_t NONNULL callback);
+int srp_set_hostname(const char *NONNULL hostname, srp_hostname_conflict_callback_t NULLABLE callback);
 
 // Called when a network state change is complete (that is, all new addresses have been saved and
 // any update to the SRP server address has been provided).   This is only needed when not using the
 // refresh mechanism.
-int srp_network_state_stable(void);
+int srp_network_state_stable(bool *NULLABLE did_something);
 
 // Delete a previously-configured SRP server address.  This should not be done during a refresh.
 int srp_delete_interface_address(uint16_t rrtype, const uint8_t *NONNULL rdata, uint16_t rdlen);
@@ -73,11 +91,25 @@ int srp_delete_server_address(uint16_t rrtype, const uint8_t *NONNULL port, cons
 int srp_start_address_refresh(void);
 
 // Call this when the address refresh is done.   This invokes srp_network_state_stable().
-int srp_finish_address_refresh(void);
+int srp_finish_address_refresh(bool *NULLABLE did_something);
+
+// Call this when an interface-only address refresh is done.   This invokes srp_network_state_stable().
+int srp_finish_interface_address_refresh(bool *NULLABLE did_something);
+
+// Call this when a service-only address refresh is done.   This invokes srp_network_state_stable().
+int srp_finish_service_address_refresh(bool *NULLABLE did_something);
 
 // Call this to deregister everything that's currently registered.  A return value other than kDNSServiceErr_NoError
 // means that there's nothing to deregister.
 int srp_deregister(void *NULLABLE os_context);
+
+// Call this to deregister a specific service instance, identified by the DNSServiceRef.  A return value
+// other than kDNSServiceErr_NoError means that the specified service instance wasn't found.
+int srp_deregister_instance(DNSServiceRef NULLABLE sdRef);
+
+// Call this to update the service type on an existing registration. This only makes sense for a subtype: if
+// this changes the base type, it will look like a new service instance to the SRP server.
+DNSServiceErrorType srp_update_service_type(DNSServiceRef NONNULL sdRef, const char *NONNULL regtype, DNSServiceRegisterReply NULLABLE callback, void *NULLABLE context);
 
 // The below functions must be provided by the host.
 
@@ -144,6 +176,13 @@ int srp_set_wakeup(void *NULLABLE host_context,
 
 // This is called to cancel a wakeup, and should not fail even if there is no wakeup pending.
 int srp_cancel_wakeup(void *NULLABLE host_context, void *NONNULL context);
+
+// Returns the current wall clock time in seconds since 1970
+uint32_t srp_timenow(void);
+
+#ifdef __cplusplus
+} // extern "C"
+#endif
 
 // Local Variables:
 // mode: C
