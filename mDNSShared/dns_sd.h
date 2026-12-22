@@ -200,6 +200,7 @@ typedef struct DNSServiceAttribute_s DNSServiceAttribute;
 typedef DNSServiceAttribute *DNSServiceAttributeRef;
 
 #if defined(__APPLE__)
+    #include <os/availability.h>
     #define DNS_SD_API_AVAILABLE(...)   API_AVAILABLE(__VA_ARGS__)
 #else
     #define DNS_SD_API_AVAILABLE(...)   DNSSD_EXPORT

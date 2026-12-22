@@ -528,27 +528,31 @@ void req_reply_register(struct req* r, int32_t err)
 	free(b.p);
 }
 
-/* the callback of DNSServiceRegisterRecord */
-void entity_reply_record(struct entity* e, int32_t err)
+static void reply_record(struct conn* c, uint32_t op, const uint32_t* ctx, uint32_t reg_index, int32_t err)
 {
-	struct conn* c = e->conn;
 	uint8_t buf[sizeof(ipc_msg_hdr) + 12];
 	ipc_msg_hdr* h = (ipc_msg_hdr*) buf;
 	uint8_t* p = buf + sizeof(*h);
 
-	if (c->dead || e->req != NULL)
-		return;
 	memset(buf, 0, sizeof(buf));
 	h->version = htonl(VERSION);
 	h->datalen = htonl(12);
-	h->op = htonl(reg_record_reply_op);
-	h->client_context.u32[0] = e->uid[0];
-	h->client_context.u32[1] = e->uid[1];
-	h->reg_index = htonl(e->reg_index);
+	h->op = htonl(op);
+	h->client_context.u32[0] = ctx[0];
+	h->client_context.u32[1] = ctx[1];
+	h->reg_index = htonl(reg_index);
 	put32(&p, 0);
 	put32(&p, 0);
 	put32(&p, (uint32_t) err);
 	conn_write(c, buf, sizeof(buf));
+}
+
+/* the callback of DNSServiceRegisterRecord */
+void entity_reply_record(struct entity* e, int32_t err)
+{
+	if (e->conn->dead || e->req != NULL)
+		return;
+	reply_record(e->conn, reg_record_reply_op, e->uid, e->reg_index, err);
 }
 
 /* ---- request handling ---- */
@@ -1186,7 +1190,7 @@ static void process_message(struct conn* c, const ipc_msg_hdr* h, uint32_t datal
 {
 	struct msg m;
 	int errfd = -1;
-	int separate;
+	int separate, queued;
 	int32_t err;
 	struct req* created = NULL;
 	struct req* before = c->reqs;
@@ -1212,7 +1216,9 @@ static void process_message(struct conn* c, const ipc_msg_hdr* h, uint32_t datal
 	if (m.op == send_bpf_OBSOLETE)
 		return; /* a packet filter descriptor: nothing to do for it */
 
-	separate = op_needs_error_socket(c, m.op);
+	/* a queued request has no error socket: only an error is reported, through the callback */
+	queued = (m.ipc_flags & IPC_FLAGS_NOERRSD) != 0;
+	separate = !queued && op_needs_error_socket(c, m.op);
 	if (separate)
 	{
 		char ctrl[64];
@@ -1241,6 +1247,11 @@ static void process_message(struct conn* c, const ipc_msg_hdr* h, uint32_t datal
 		ssize_t w = send(errfd, &n, 4, MSG_NOSIGNAL);
 		(void) w;
 		close(errfd);
+	}
+	else if (queued)
+	{
+		if (err != 0)
+			reply_record(c, async_error_op, m.ctx, m.reg_index, err);
 	}
 	else
 	{
