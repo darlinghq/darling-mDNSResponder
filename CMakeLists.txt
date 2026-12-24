@@ -14,10 +14,20 @@ project(darling-mDNSResponder)
 include_directories(
 	mDNSShared
 	mDNSMacOSX
+	# mDNSCore/mdns_strict.h is included by name from the sources of every part
+	mDNSCore
 )
 
 add_compile_options(
 	-fwrapv
+)
+
+# Apple's mdns_strict.h turns into its strict wrappers on __APPLE__ and needs
+# mDNSMacOSX/secure_coding/strict.h, which the open-source release does not ship
+# (it lives in the closed-source platform layer). Build with the non-strict
+# wrappers, as Apple's own non-macOS builds do.
+add_compile_definitions(
+	MDNS_NO_STRICT=1
 )
 
 #

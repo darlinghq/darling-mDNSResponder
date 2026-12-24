@@ -1,11 +1,11 @@
 /*
- * Copyright (c) 2018-2020 Apple Inc. All rights reserved.
+ * Copyright (c) 2018-2025 Apple Inc. All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
  *
- *     http://www.apache.org/licenses/LICENSE-2.0
+ *     https://www.apache.org/licenses/LICENSE-2.0
  *
  * Unless required by applicable law or agreed to in writing, software
  * distributed under the License is distributed on an "AS IS" BASIS,
@@ -19,41 +19,18 @@
 #include "DNSCommon.h"
 #include "uDNS.h"
 
-#if MDNSRESPONDER_SUPPORTS(APPLE, QUERIER)
-#include "QuerierSupport.h"
-#endif
 
-#if MDNSRESPONDER_SUPPORTS(APPLE, D2D)
-#include "D2D.h"
-#endif
 
-#if MDNSRESPONDER_SUPPORTS(APPLE, REACHABILITY_TRIGGER)
-#include "mDNSMacOSX.h"
-#endif
 
-#if MDNSRESPONDER_SUPPORTS(APPLE, UNREADY_INTERFACES)
-#include <dispatch/dispatch.h>
-#include <net/if.h>
-#endif
 
-#if MDNSRESPONDER_SUPPORTS(APPLE, WEB_CONTENT_FILTER)
-#include <WebFilterDNS/WebFilterDNS.h>
 
-int WCFIsServerRunning(WCFConnection *conn) __attribute__((weak_import));
-int WCFNameResolvesToAddr(WCFConnection *conn, char* domainName, struct sockaddr* address, uid_t userid) __attribute__((weak_import));
-int WCFNameResolvesToName(WCFConnection *conn, char* fromName, char* toName, uid_t userid) __attribute__((weak_import));
-#endif
 
-#if MDNSRESPONDER_SUPPORTS(APPLE, DNSSECv2)
-#include "dnssec_v2.h"
-#endif
+
+#include "mdns_strict.h"
 
 #define RecordTypeIsAddress(TYPE)   (((TYPE) == kDNSType_A) || ((TYPE) == kDNSType_AAAA))
 
 extern mDNS mDNSStorage;
-#if MDNSRESPONDER_SUPPORTS(APPLE, UNICAST_DOTLOCAL)
-extern domainname ActiveDirectoryPrimaryDomain;
-#endif
 
 // Normally we append search domains only for queries with a single label that are not fully qualified. This can be
 // overridden to apply search domains for queries (that are not fully qualified) with any number of labels e.g., moon,
@@ -62,7 +39,6 @@ mDNSBool AlwaysAppendSearchDomains = mDNSfalse;
 
 // Control enabling optimistic DNS - Phil
 mDNSBool EnableAllowExpired = mDNStrue;
-
 
 typedef struct
 {
@@ -78,15 +54,8 @@ typedef struct
     const mDNSu8 *          effectiveUUID;
     mDNSu32                 peerUID;
     mDNSBool                isInAppBrowserRequest;
-#if MDNSRESPONDER_SUPPORTS(APPLE, QUERIER)
-    const mDNSu8 *          resolverUUID;
-	mdns_dns_service_id_t	customID;
-    mDNSBool                needEncryption;
-#endif
-#if MDNSRESPONDER_SUPPORTS(APPLE, AUDIT_TOKEN)
-    const audit_token_t *   peerAuditToken;
-    const audit_token_t *   delegatorAuditToken;
-#endif
+    mDNSBool                useAAAAFallback;
+    mDNSBool                persistWhenARecordsUnusable;
 
 }   QueryRecordOpParams;
 
@@ -113,12 +82,6 @@ mDNSlocal mStatus InterfaceIndexToInterfaceID(mDNSu32 inInterfaceIndex, mDNSInte
 mDNSlocal mDNSBool DomainNameIsSingleLabel(const domainname *inName);
 mDNSlocal mDNSBool StringEndsWithDot(const char *inString);
 mDNSlocal const domainname * NextSearchDomain(QueryRecordOp *inOp);
-#if MDNSRESPONDER_SUPPORTS(APPLE, UNICAST_DOTLOCAL)
-mDNSlocal mDNSBool DomainNameIsInSearchList(const domainname *domain, mDNSBool inExcludeLocal);
-#endif
-#if MDNSRESPONDER_SUPPORTS(APPLE, WEB_CONTENT_FILTER)
-mDNSlocal void NotifyWebContentFilter(const ResourceRecord *inAnswer, uid_t inUID);
-#endif
 
 mDNSexport void GetAddrInfoClientRequestParamsInit(GetAddrInfoClientRequestParams *inParams)
 {
@@ -144,7 +107,7 @@ mDNSexport mStatus GetAddrInfoClientRequestStart(GetAddrInfoClientRequest *inReq
         goto exit;
     }
 
-    if (inParams->protocols & ~(kDNSServiceProtocol_IPv4|kDNSServiceProtocol_IPv6))
+    if (inParams->protocols & ~((mDNSu32)(kDNSServiceProtocol_IPv4|kDNSServiceProtocol_IPv6)))
     {
         err = mStatus_BadParamErr;
         goto exit;
@@ -197,16 +160,8 @@ mDNSexport mStatus GetAddrInfoClientRequestStart(GetAddrInfoClientRequest *inReq
     opParams.effectivePID           = inParams->effectivePID;
     opParams.effectiveUUID          = inParams->effectiveUUID;
     opParams.peerUID                = inParams->peerUID;
-#if MDNSRESPONDER_SUPPORTS(APPLE, QUERIER)
-    opParams.resolverUUID           = inParams->resolverUUID;
-    opParams.customID               = inParams->customID;
-    opParams.needEncryption         = inParams->needEncryption;
-#endif
-#if MDNSRESPONDER_SUPPORTS(APPLE, AUDIT_TOKEN)
-    opParams.peerAuditToken         = inParams->peerAuditToken;
-    opParams.delegatorAuditToken    = inParams->delegatorAuditToken;
-    opParams.isInAppBrowserRequest  = inParams->isInAppBrowserRequest;
-#endif
+    opParams.persistWhenARecordsUnusable = inParams->persistWhenARecordsUnusable;
+
     if (inRequest->protocols & kDNSServiceProtocol_IPv6)
     {
         err = QueryRecordOpCreate(&inRequest->op6);
@@ -237,42 +192,6 @@ mDNSexport void GetAddrInfoClientRequestStop(GetAddrInfoClientRequest *inRequest
     if (inRequest->op4) QueryRecordOpStop(inRequest->op4);
     if (inRequest->op6) QueryRecordOpStop(inRequest->op6);
 
-#if MDNSRESPONDER_SUPPORTS(APPLE, REACHABILITY_TRIGGER)
-    {
-        const QueryRecordOp * const     op4 = inRequest->op4;
-        const QueryRecordOp * const     op6 = inRequest->op6;
-        const DNSQuestion *             q4  = mDNSNULL;
-        const DNSQuestion *             q6  = mDNSNULL;
-
-        if (op4)
-        {
-            if (op4->answered)
-            {
-                // If we have a v4 answer and if we timed out prematurely before, provide a trigger to the upper layer so
-                // that it can retry questions if needed. - Mohan
-                q4 = &op4->q;
-            }
-            else if (op4->q.TimeoutQuestion)
-            {
-                // If we are not delivering answers, we may be timing out prematurely. Note down the current state so that
-                // we know to retry when we see a valid response again. - Mohan
-                mDNSPlatformUpdateDNSStatus(&op4->q);
-            }
-        }
-        if (op6)
-        {
-            if (op6->answered)
-            {
-                q6 = &op6->q;
-            }
-            else if (op6->q.TimeoutQuestion)
-            {
-                mDNSPlatformUpdateDNSStatus(&op6->q);
-            }
-        }
-        mDNSPlatformTriggerDNSRetry(q4, q6);
-    }
-#endif
 
     if (inRequest->op4)
     {
@@ -316,9 +235,6 @@ mDNSexport mStatus QueryRecordClientRequestStart(QueryRecordClientRequest *inReq
     mDNSInterfaceID     interfaceID;
     mDNSBool            appendSearchDomains;
     QueryRecordOpParams opParams;
-#if MDNSRESPONDER_SUPPORTS(APPLE, DNSSECv2)
-    dnssec_context_t *  dnssecContext = mDNSNULL;
-#endif
 
     err = InterfaceIndexToInterfaceID(inParams->interfaceIndex, &interfaceID);
     if (err) goto exit;
@@ -343,6 +259,7 @@ mDNSexport mStatus QueryRecordClientRequestStart(QueryRecordClientRequest *inReq
     QueryRecordOpParamsInit(&opParams);
     opParams.requestID              = inParams->requestID;
     opParams.qname                  = &qname;
+    opParams.flags                  = inParams->flags;
     opParams.qtype                  = inParams->qtype;
     opParams.qclass                 = inParams->qclass;
     opParams.interfaceID            = interfaceID;
@@ -350,42 +267,9 @@ mDNSexport mStatus QueryRecordClientRequestStart(QueryRecordClientRequest *inReq
     opParams.effectivePID           = inParams->effectivePID;
     opParams.effectiveUUID          = inParams->effectiveUUID;
     opParams.peerUID                = inParams->peerUID;
-#if MDNSRESPONDER_SUPPORTS(APPLE, QUERIER)
-    opParams.resolverUUID           = inParams->resolverUUID;
-    opParams.customID               = inParams->customID;
-    opParams.needEncryption         = inParams->needEncryption;
-#endif
-#if MDNSRESPONDER_SUPPORTS(APPLE, AUDIT_TOKEN)
-    opParams.peerAuditToken         = inParams->peerAuditToken;
-    opParams.delegatorAuditToken    = inParams->delegatorAuditToken;
-    opParams.isInAppBrowserRequest  = inParams->isInAppBrowserRequest;
-#endif
-#if MDNSRESPONDER_SUPPORTS(APPLE, DNSSECv2)
-    // Query ends with ".local." and query for RRSIG or ANY type cannot be validated by DNSSEC even if the user sets the
-    // kDNSServiceFlagsEnableDNSSEC flag.
-    if (FLAGS_CONTAIN_DNSOK_BIT(inParams->flags) && is_eligible_for_dnssec(&qname, inParams->qtype))
-    {
-        opParams.flags = inParams->flags | kDNSServiceFlagsReturnIntermediates; // to handle CNAME reference
-        err = create_dnssec_context_t(inRequest, inParams->requestID, &qname, inParams->qtype, inParams->qclass,
-            interfaceID, -1, inParams->flags, appendSearchDomains, inParams->effectivePID, inParams->effectiveUUID,
-            inParams->peerUID,
-#if MDNSRESPONDER_SUPPORTS(APPLE, AUDIT_TOKEN)
-            inParams->peerAuditToken, inParams->delegatorAuditToken,
-#endif
-#if MDNSRESPONDER_SUPPORTS(APPLE, QUERIER)
-            mDNSNULL, inParams->needEncryption, inParams->customID,
-#endif
-            inResultHandler, inResultContext, mDNSNULL, &dnssecContext);
-        require_action(err == mStatus_NoError, exit, log_debug("create_dnssec_context_t failed; error_description='%s'",
-            mStatusDescription(err)));
+    opParams.useAAAAFallback   = inParams->useAAAAFallback;
 
-        err = QueryRecordOpStart(&inRequest->op, &opParams, query_record_result_reply_with_dnssec, dnssecContext);
-    } else
-#endif // MDNSRESPONDER_SUPPORTS(APPLE, DNSSECv2)
-    {
-        opParams.flags = inParams->flags;
-        err = QueryRecordOpStart(&inRequest->op, &opParams, inResultHandler, inResultContext);
-    }
+    err = QueryRecordOpStart(&inRequest->op, &opParams, inResultHandler, inResultContext);
 
 exit:
     if (err) QueryRecordClientRequestStop(inRequest);
@@ -396,20 +280,6 @@ mDNSexport void QueryRecordClientRequestStop(QueryRecordClientRequest *inRequest
 {
     QueryRecordOpStop(&inRequest->op);
 
-#if MDNSRESPONDER_SUPPORTS(APPLE, DNSSECv2)
-    stop_dnssec_if_enable_dnssec(inRequest);
-#endif
-
-#if MDNSRESPONDER_SUPPORTS(APPLE, REACHABILITY_TRIGGER)
-    if (inRequest->op.answered)
-    {
-        DNSQuestion *v4q, *v6q;
-        // If we are receiving positive answers, provide the hint to the upper layer. - Mohan
-        v4q = (inRequest->op.q.qtype == kDNSType_A)    ? &inRequest->op.q : mDNSNULL;
-        v6q = (inRequest->op.q.qtype == kDNSType_AAAA) ? &inRequest->op.q : mDNSNULL;
-        mDNSPlatformTriggerDNSRetry(v4q, v6q);
-    }
-#endif
 }
 
 mDNSexport const domainname * QueryRecordClientRequestGetQName(const QueryRecordClientRequest *inRequest)
@@ -426,61 +296,6 @@ mDNSexport mDNSBool QueryRecordClientRequestIsMulticast(QueryRecordClientRequest
 {
     return (QueryRecordOpIsMulticast(&inRequest->op) ? mDNStrue : mDNSfalse);
 }
-#if MDNSRESPONDER_SUPPORTS(APPLE, DNSSECv2)
-mDNSexport mStatus QueryRecordOpStartForClientRequest(
-    QueryRecordOp *             inOp,
-    mDNSu32                     inReqID,
-    const domainname *          inQName,
-    mDNSu16                     inQType,
-    mDNSu16                     inQClass,
-    mDNSInterfaceID             inInterfaceID,
-    mDNSs32                     inServiceID,
-    mDNSu32                     inFlags,
-    mDNSBool                    inAppendSearchDomains,
-    mDNSs32                     inPID,
-    const mDNSu8                inUUID[UUID_SIZE],
-    mDNSu32                     inUID,
-#if MDNSRESPONDER_SUPPORTS(APPLE, AUDIT_TOKEN)
-    const audit_token_t *       inPeerAuditTokenPtr,
-    const audit_token_t *       inDelegateAuditTokenPtr,
-#endif
-#if MDNSRESPONDER_SUPPORTS(APPLE, QUERIER)
-    const mDNSu8                inResolverUUID[UUID_SIZE],
-    mDNSBool                    inNeedEncryption,
-    const mdns_dns_service_id_t inCustomID,
-#endif
-    QueryRecordResultHandler    inResultHandler,
-    void *                      inResultContext) {
-    QueryRecordOpParams opParams;
-    QueryRecordOpParamsInit(&opParams);
-    opParams.requestID           = inReqID;
-    opParams.qname               = inQName;
-    opParams.qtype               = inQType;
-    opParams.qclass              = inQClass;
-    opParams.interfaceID         = inInterfaceID;
-    opParams.serviceID           = inServiceID;
-    opParams.flags               = inFlags;
-    opParams.appendSearchDomains = inAppendSearchDomains;
-    opParams.effectivePID        = inPID;
-    opParams.effectiveUUID       = inUUID;
-    opParams.peerUID             = inUID;
-#if MDNSRESPONDER_SUPPORTS(APPLE, QUERIER)
-    opParams.resolverUUID        = inResolverUUID;
-    opParams.customID            = inCustomID;
-    opParams.needEncryption      = inNeedEncryption;
-#endif
-#if MDNSRESPONDER_SUPPORTS(APPLE, AUDIT_TOKEN)
-    opParams.peerAuditToken      = inPeerAuditTokenPtr;
-    opParams.delegatorAuditToken = inDelegateAuditTokenPtr;
-#endif
-    return QueryRecordOpStart(inOp, &opParams, inResultHandler, inResultContext);
-}
-
-mDNSexport void QueryRecordOpStopForClientRequest(QueryRecordOp *op) {
-    QueryRecordOpStop(op);
-}
-
-#endif // MDNSRESPONDER_SUPPORTS(APPLE, DNSSECv2)
 
 mDNSlocal mStatus QueryRecordOpCreate(QueryRecordOp **outOp)
 {
@@ -505,6 +320,48 @@ mDNSlocal void QueryRecordOpFree(QueryRecordOp *operation)
     mDNSPlatformMemFree(operation);
 }
 
+mDNSlocal void QueryRecordOpEventHandler(DNSQuestion *const inQuestion, const mDNSQuestionEvent event)
+{
+    QueryRecordOp *const op = (QueryRecordOp *)inQuestion->QuestionContext;
+    switch (event)
+    {
+        case mDNSQuestionEvent_NoMoreExpiredRecords:
+            if ((inQuestion->ExpRecordPolicy == mDNSExpiredRecordPolicy_UseCached) && op->gotExpiredCNAME)
+            {
+                // If an expired CNAME record was encountered, then rewind back to the original QNAME.
+                QueryRecordOpStopQuestion(inQuestion);
+                LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_INFO,
+                    "[R%u->Q%u] Restarting question that got expired CNAMEs -- current name: " PRI_DM_NAME
+                    ", original name: " PRI_DM_NAME ", type: " PUB_DNS_TYPE,
+                    op->reqID, mDNSVal16(inQuestion->TargetQID), DM_NAME_PARAM(&inQuestion->qname), DM_NAME_PARAM(op->qname),
+                    DNS_TYPE_PARAM(inQuestion->qtype));
+                op->gotExpiredCNAME = mDNSfalse;
+                AssignDomainName(&inQuestion->qname, op->qname);
+                inQuestion->ExpRecordPolicy = mDNSExpiredRecordPolicy_Immortalize;
+                const domainname *domain = mDNSNULL;
+                // If we're appending search domains, the DNSQuestion needs to be retried without Optimistic DNS,
+                // but with the search domain we just used, so restore the search list index to avoid skipping to
+                // the next search domain.
+                //
+                // Note that when AppendSearchDomains is true, searchListIndex is the index of the next search
+                // domain to try. So if searchListIndex is 0 or negative, that means that we are not currently in
+                // the middle of iterating the search domain list, so no search domain needs to be restored. If
+                // searchListIndex is greater than 0, then we're currently in the middle of iterating through the
+                // search domain list, so the search domain that's currently in effect needs to be restored.
+                if (inQuestion->AppendSearchDomains && (op->searchListIndex > 0))
+                {
+                    op->searchListIndex = op->searchListIndexLast;
+                    domain = NextSearchDomain(op);
+                }
+                QueryRecordOpRestartUnicastQuestion(op, inQuestion, domain);
+            }
+            break;
+
+        MDNS_COVERED_SWITCH_DEFAULT:
+            break;
+    }
+}
+
 #define VALID_MSAD_SRV_TRANSPORT(T) \
     (SameDomainLabel((T)->c, (const mDNSu8 *)"\x4_tcp") || SameDomainLabel((T)->c, (const mDNSu8 *)"\x4_udp"))
 #define VALID_MSAD_SRV(Q) ((Q)->qtype == kDNSType_SRV && VALID_MSAD_SRV_TRANSPORT(SecondLabel(&(Q)->qname)))
@@ -527,61 +384,46 @@ mDNSlocal mStatus QueryRecordOpStart(QueryRecordOp *inOp, const QueryRecordOpPar
     }
     mDNSPlatformMemCopy(inOp->qname, inParams->qname, len);
 
-    inOp->interfaceID   = inParams->interfaceID;
-    inOp->reqID         = inParams->requestID;
-    inOp->resultHandler = inResultHandler;
-    inOp->resultContext = inResultContext;
-
+    inOp->interfaceID          = inParams->interfaceID;
+    inOp->reqID                = inParams->requestID;
+    inOp->resultHandler        = inResultHandler;
+    inOp->resultContext        = inResultContext;
+    inOp->useAAAAFallback      = inParams->useAAAAFallback;
     // Set up DNSQuestion.
-
-    if (EnableAllowExpired && (inParams->flags & kDNSServiceFlagsAllowExpiredAnswers))
+    q->flags = inParams->flags;
+    // If appending search domains, clear the kDNSServiceFlagsPathEvaluationDone flag since path evaluation needs to be
+    // performed for each FQDN that's the result of appending a search domain from the search domain list to the
+    // original PQDN in the client request. Path evaluation takes the FQDN being queried as a parameter, so it's
+    // necessary to perform a new path evaluation when dealing with a new FQDN so that the appropriate DNS service is
+    // used.
+    if (inParams->appendSearchDomains)
     {
-        q->allowExpired = AllowExpired_AllowExpiredAnswers;
+        q->flags &= ~((DNSServiceFlags)kDNSServiceFlagsPathEvaluationDone);
+    }
+    mDNSBool allowExpiredAnswers = EnableAllowExpired && (q->flags & kDNSServiceFlagsAllowExpiredAnswers);
+    if (allowExpiredAnswers)
+    {
+        q->ExpRecordPolicy     = mDNSExpiredRecordPolicy_UseCached;
     }
     else
     {
-        q->allowExpired = AllowExpired_None;
+        q->ExpRecordPolicy     = mDNSExpiredRecordPolicy_DoNotUse;
     }
-    q->ServiceID = inParams->serviceID;
-#if MDNSRESPONDER_SUPPORTS(APPLE, AUDIT_TOKEN)
-    q->inAppBrowserRequest = inParams->isInAppBrowserRequest;
-    if (inParams->peerAuditToken)
-    {
-        q->peerAuditToken = *inParams->peerAuditToken;
-    }
-    if (inParams->delegatorAuditToken)
-    {
-        q->delegateAuditToken = *inParams->delegatorAuditToken;
-    }
-#endif
-#if MDNSRESPONDER_SUPPORTS(APPLE, QUERIER)
-    if (inParams->resolverUUID)
-    {
-        mDNSPlatformMemCopy(q->ResolverUUID, inParams->resolverUUID, UUID_SIZE);
-    }
-#endif
-    q->InterfaceID          = inParams->interfaceID;
-    q->flags                = inParams->flags;
+    q->ServiceID                  = inParams->serviceID;
+    q->InterfaceID                = inParams->interfaceID;
     AssignDomainName(&q->qname, inParams->qname);
-    q->qtype                = inParams->qtype;
-    q->qclass               = inParams->qclass;
-    q->LongLived            = (inParams->flags & kDNSServiceFlagsLongLivedQuery)            ? mDNStrue : mDNSfalse;
-    q->ForceMCast           = (inParams->flags & kDNSServiceFlagsForceMulticast)            ? mDNStrue : mDNSfalse;
-    q->ReturnIntermed       = (inParams->flags & kDNSServiceFlagsReturnIntermediates)       ? mDNStrue : mDNSfalse;
-    q->SuppressUnusable     = (inParams->flags & kDNSServiceFlagsSuppressUnusable)          ? mDNStrue : mDNSfalse;
-    q->TimeoutQuestion      = (inParams->flags & kDNSServiceFlagsTimeout)                   ? mDNStrue : mDNSfalse;
-    q->UseBackgroundTraffic = (inParams->flags & kDNSServiceFlagsBackgroundTrafficClass)    ? mDNStrue : mDNSfalse;
-    q->AppendSearchDomains  = inParams->appendSearchDomains;
-#if MDNSRESPONDER_SUPPORTS(APPLE, QUERIER)
-    q->RequireEncryption    = inParams->needEncryption;
-    q->CustomID             = inParams->customID;
-#endif
+    q->qtype                      = inParams->qtype;
+    q->qclass                     = inParams->qclass;
+    q->LongLived                  = (q->flags & kDNSServiceFlagsLongLivedQuery) != 0;
+    q->ForceMCast                 = (q->flags & kDNSServiceFlagsForceMulticast) != 0;
+    q->ReturnIntermed             = (q->flags & kDNSServiceFlagsReturnIntermediates) != 0;
+    q->SuppressUnusable           = (q->flags & kDNSServiceFlagsSuppressUnusable) != 0;
+    q->TimeoutQuestion            = (q->flags & kDNSServiceFlagsTimeout) != 0;
+    q->UseBackgroundTraffic       = (q->flags & kDNSServiceFlagsBackgroundTrafficClass) != 0;
+    q->AppendSearchDomains        = inParams->appendSearchDomains;
+    q->PersistWhenRecordsUnusable = (inParams->qtype == kDNSType_A) && inParams->persistWhenARecordsUnusable;
     q->InitialCacheMiss     = mDNSfalse;
 
-#if MDNSRESPONDER_SUPPORTS(APPLE, DNSSECv2)
-    err = initialize_dnssec_status_t(&q->DNSSECStatus, inParams->qname, inParams->qtype, inParams->flags, inResultContext);
-    require_action(err == mStatus_NoError, exit, log_debug("initialize_dnssec_status failed; error_description='%s'", mStatusDescription(err)));
-#endif // MDNSRESPONDER_SUPPORTS(APPLE, DNSSECv2)
 
     q->pid              = inParams->effectivePID;
     if (inParams->effectiveUUID)
@@ -592,63 +434,18 @@ mDNSlocal mStatus QueryRecordOpStart(QueryRecordOp *inOp, const QueryRecordOpPar
     q->request_id       = inParams->requestID;
     q->QuestionCallback = QueryRecordOpCallback;
     q->ResetHandler     = QueryRecordOpResetHandler;
+    q->EventHandler     = QueryRecordOpEventHandler;
 
     // For single label queries that are not fully qualified, look at /etc/hosts, cache and try search domains before trying
     // them on the wire as a single label query. - Mohan
 
     if (q->AppendSearchDomains && DomainNameIsSingleLabel(inOp->qname)) q->InterfaceID = mDNSInterface_LocalOnly;
+
+
     err = QueryRecordOpStartQuestion(inOp, q);
     if (err) goto exit;
 
-#if MDNSRESPONDER_SUPPORTS(APPLE, D2D)
-    if (callExternalHelpers(q->InterfaceID, &q->qname, q->flags))
-    {
-        external_start_browsing_for_service(q->InterfaceID, &q->qname, q->qtype, q->flags, q->pid);
-    }
-#endif
 
-#if MDNSRESPONDER_SUPPORTS(APPLE, UNICAST_DOTLOCAL)
-    if ((RecordTypeIsAddress(q->qtype) || VALID_MSAD_SRV(&inOp->q)) && !q->ForceMCast &&
-        SameDomainLabel(LastLabel(&q->qname), (const mDNSu8 *)&localdomain))
-    {
-        DNSQuestion *       q2;
-
-        q2 = (DNSQuestion *) mDNSPlatformMemAllocate((mDNSu32)sizeof(*inOp->q2));
-        if (!q2)
-        {
-            err = mStatus_NoMemoryErr;
-            goto exit;
-        }
-        inOp->q2 = q2;
-
-        *q2 = *q;
-        q2->IsUnicastDotLocal = mDNStrue;
-
-        if ((CountLabels(&q2->qname) == 2) && !SameDomainName(&q2->qname, &ActiveDirectoryPrimaryDomain)
-            && !DomainNameIsInSearchList(&q2->qname, mDNSfalse))
-        {
-            inOp->q2Type                = q2->qtype;
-            inOp->q2LongLived           = q2->LongLived;
-            inOp->q2ReturnIntermed      = q2->ReturnIntermed;
-            inOp->q2TimeoutQuestion     = q2->TimeoutQuestion;
-            inOp->q2AppendSearchDomains = q2->AppendSearchDomains;
-
-            AssignDomainName(&q2->qname, &localdomain);
-            q2->qtype                   = kDNSType_SOA;
-            q2->LongLived               = mDNSfalse;
-            q2->ReturnIntermed          = mDNStrue;
-            q2->TimeoutQuestion         = mDNSfalse;
-            q2->AppendSearchDomains     = mDNSfalse;
-        }
-
-        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_INFO,
-               "[R%u] QueryRecordOpStart: starting parallel unicast query for " PRI_DM_NAME " " PUB_S,
-               inOp->reqID, DM_NAME_PARAM(&q2->qname), DNSTypeName(q2->qtype));
-
-        err = QueryRecordOpStartQuestion(inOp, q2);
-        if (err) goto exit;
-    }
-#endif
     err = mStatus_NoError;
 
 exit:
@@ -661,26 +458,12 @@ mDNSlocal void QueryRecordOpStop(QueryRecordOp *op)
     if (op->q.QuestionContext)
     {
         QueryRecordOpStopQuestion(&op->q);
-#if MDNSRESPONDER_SUPPORTS(APPLE, D2D)
-        if (callExternalHelpers(op->q.InterfaceID, op->qname, op->q.flags))
-        {
-            external_stop_browsing_for_service(op->q.InterfaceID, &op->q.qname, op->q.qtype, op->q.flags, op->q.pid);
-        }
-#endif
     }
     if (op->qname)
     {
         mDNSPlatformMemFree(op->qname);
         op->qname = mDNSNULL;
     }
-#if MDNSRESPONDER_SUPPORTS(APPLE, UNICAST_DOTLOCAL)
-    if (op->q2)
-    {
-        if (op->q2->QuestionContext) QueryRecordOpStopQuestion(op->q2);
-        mDNSPlatformMemFree(op->q2);
-        op->q2 = mDNSNULL;
-    }
-#endif
 }
 
 mDNSlocal mDNSBool QueryRecordOpIsMulticast(const QueryRecordOp *op)
@@ -704,35 +487,23 @@ mDNSlocal void QueryRecordOpCallback(mDNS *m, DNSQuestion *inQuestion, const Res
     QueryRecordOp *const        op = (QueryRecordOp *)inQuestion->QuestionContext;
     const domainname *          domain;
 
-#if MDNSRESPONDER_SUPPORTS(APPLE, UNICAST_DOTLOCAL)
-    if ((inQuestion == op->q2) && (inQuestion->qtype == kDNSType_SOA))
+    // The mDNSExpiredRecordPolicy_UseCached policy unconditionally provides us with CNAMEs. So if the client
+    // doesn't want intermediate results, which includes CNAMEs, then don't provide them with CNAMEs unless the
+    // client request was specifically for CNAME records.
+    if (inQuestion->ExpRecordPolicy == mDNSExpiredRecordPolicy_UseCached)
     {
-        DNSQuestion * const     q2 = op->q2;
-
-        if (inAnswer->rrtype != kDNSType_SOA) goto exit;
-        QueryRecordOpStopQuestion(q2);
-
-        // Restore DNSQuestion variables that were modified for the SOA query.
-
-        q2->qtype               = op->q2Type;
-        q2->LongLived           = op->q2LongLived;
-        q2->ReturnIntermed      = op->q2ReturnIntermed;
-        q2->TimeoutQuestion     = op->q2TimeoutQuestion;
-        q2->AppendSearchDomains = op->q2AppendSearchDomains;
-
-        if (inAnswer->RecordType != kDNSRecordTypePacketNegative)
+        if ((inAddRecord == QC_add) && (inAnswer->rrtype == kDNSType_CNAME))
         {
-            QueryRecordOpRestartUnicastQuestion(op, q2, mDNSNULL);
+            if (inAnswer->mortality == Mortality_Ghost)
+            {
+                op->gotExpiredCNAME = mDNStrue;
+            }
+            if (!(inQuestion->ReturnIntermed || (inQuestion->qtype == kDNSType_CNAME)))
+            {
+                goto exit;
+            }
         }
-        else if (q2->AppendSearchDomains)
-        {
-            domain = NextSearchDomain(op);
-            if (domain) QueryRecordOpRestartUnicastQuestion(op, q2, domain);
-        }
-        goto exit;
     }
-#endif
-
     if (inAddRecord == QC_suppressed)
     {
         LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEBUG,
@@ -745,7 +516,7 @@ mDNSlocal void QueryRecordOpCallback(mDNS *m, DNSQuestion *inQuestion, const Res
     {
         if (inQuestion->TimeoutQuestion && ((GetTimeNow(m) - inQuestion->StopTime) >= 0))
         {
-            LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_INFO,
+            LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT,
                    "[R%u] QueryRecordOpCallback: Question " PRI_DM_NAME " (" PUB_S ") timing out, InterfaceID %p",
                    op->reqID, DM_NAME_PARAM(&inQuestion->qname), DNSTypeName(inQuestion->qtype),
                    inQuestion->InterfaceID);
@@ -763,23 +534,16 @@ mDNSlocal void QueryRecordOpCallback(mDNS *m, DNSQuestion *inQuestion, const Res
                     goto exit;
                 }
             }
-#if MDNSRESPONDER_SUPPORTS(APPLE, UNICAST_DOTLOCAL)
-            if (!inAnswer->InterfaceID && IsLocalDomain(inAnswer->name))
+            if (op->useAAAAFallback && (inQuestion->qtype == kDNSType_AAAA) && (inAnswer->rcode != kDNSFlag1_RC_NXDomain))
             {
-                if ((RecordTypeIsAddress(inQuestion->qtype) &&
-                    (inAnswer->negativeRecordType == kNegativeRecordType_NoData)) ||
-                    DomainNameIsInSearchList(&inQuestion->qname, mDNStrue))
-                {
-                    LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_INFO,
-                           "[R%u] QueryRecordOpCallback: Question " PRI_DM_NAME " (" PUB_S ") answering local with negative unicast response",
-                           op->reqID, DM_NAME_PARAM(&inQuestion->qname), DNSTypeName(inQuestion->qtype));
-                }
-                else
-                {
-                    goto exit;
-                }
+                LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEBUG,
+                    "[R%u] Restarting question for " PRI_DM_NAME " AAAA record as question for A record (RCODE %d)",
+                    op->reqID, DM_NAME_PARAM(&inQuestion->qname), inAnswer->rcode);
+                QueryRecordOpStopQuestion(inQuestion);
+                inQuestion->qtype = kDNSType_A;
+                QueryRecordOpStartQuestion(op, inQuestion);
+                goto exit;
             }
-#endif
             resultErr = kDNSServiceErr_NoSuchRecord;
         }
     }
@@ -788,19 +552,20 @@ mDNSlocal void QueryRecordOpCallback(mDNS *m, DNSQuestion *inQuestion, const Res
         resultErr = kDNSServiceErr_NoError;
     }
 
-#if MDNSRESPONDER_SUPPORTS(APPLE, REACHABILITY_TRIGGER)
-    if ((resultErr != kDNSServiceErr_Timeout) && (inAddRecord == QC_add))
+
+
+    // The result handler is allowed to stop the client request, so it's not safe to touch the DNSQuestion or
+    // the QueryRecordOp unless m->CurrentQuestion still points to this DNSQuestion.
+    if (op->resultHandler)
     {
-        op->answered = mDNStrue;
+        const mDNSBool expired = (inAddRecord == QC_add) && (op->gotExpiredCNAME || (inAnswer->mortality == Mortality_Ghost));
+        op->resultHandler(m, inQuestion, inAnswer, expired, inAddRecord, resultErr, op->resultContext);
     }
-#endif
+    if (m->CurrentQuestion == inQuestion)
+    {
+        if (resultErr == kDNSServiceErr_Timeout) QueryRecordOpStopQuestion(inQuestion);
+    }
 
-    if (op->resultHandler) op->resultHandler(m, inQuestion, inAnswer, inAddRecord, resultErr, op->resultContext);
-    if (resultErr == kDNSServiceErr_Timeout) QueryRecordOpStopQuestion(inQuestion);
-
-#if MDNSRESPONDER_SUPPORTS(APPLE, WEB_CONTENT_FILTER)
-    NotifyWebContentFilter(inAnswer, inQuestion->euid);
-#endif
 
 exit:
     return;
@@ -820,6 +585,7 @@ mDNSlocal void QueryRecordOpResetHandler(DNSQuestion *inQuestion)
         inQuestion->InterfaceID = op->interfaceID;
     }
     op->searchListIndex = 0;
+    op->searchListIndexLast = 0;
 }
 
 mDNSlocal mStatus QueryRecordOpStartQuestion(QueryRecordOp *inOp, DNSQuestion *inQuestion)
@@ -874,44 +640,10 @@ mDNSlocal mStatus InterfaceIndexToInterfaceID(mDNSu32 inInterfaceIndex, mDNSInte
 
     interfaceID = mDNSPlatformInterfaceIDfromInterfaceIndex(&mDNSStorage, inInterfaceIndex);
 
-#if MDNSRESPONDER_SUPPORTS(APPLE, UNREADY_INTERFACES)
-    // The request is scoped to a specific interface index, but the interface is not currently in our list.
-    if ((inInterfaceIndex != kDNSServiceInterfaceIndexAny) && (interfaceID == mDNSInterface_Any))
-    {
-        static dispatch_once_t      getLoopbackIndexOnce = 0;
-        static mDNSu32              loopbackIndex = 0;
-
-        dispatch_once(&getLoopbackIndexOnce,
-        ^{
-            loopbackIndex = if_nametoindex("lo0");
-        });
-
-        // If it's one of the specially defined inteface index values, just return an error. Also, caller should return an
-        // error immediately if lo0 is not configured into the current active interfaces. See <rdar://problem/21967160>.
-        if ((inInterfaceIndex == kDNSServiceInterfaceIndexLocalOnly) ||
-            (inInterfaceIndex == kDNSServiceInterfaceIndexUnicast)   ||
-            (inInterfaceIndex == kDNSServiceInterfaceIndexP2P)       ||
-            (inInterfaceIndex == kDNSServiceInterfaceIndexBLE)       ||
-            (inInterfaceIndex == loopbackIndex))
-        {
-            LogInfo("ERROR: bad interfaceIndex %d", inInterfaceIndex);
-            err = mStatus_BadParamErr;
-            goto exit;
-        }
-
-        // Otherwise, use the specified interface index value and the request will be applied to that interface when it
-        // comes up.
-        interfaceID = (mDNSInterfaceID)(uintptr_t)inInterfaceIndex;
-        LogInfo("Query pending for interface index %d", inInterfaceIndex);
-    }
-#endif
 
     *outInterfaceID = interfaceID;
     err = mStatus_NoError;
 
-#if MDNSRESPONDER_SUPPORTS(APPLE, UNREADY_INTERFACES)
-exit:
-#endif
     return err;
 }
 
@@ -957,6 +689,7 @@ mDNSlocal const domainname * NextSearchDomain(QueryRecordOp *inOp)
 {
     const domainname *      domain;
 
+    inOp->searchListIndexLast = inOp->searchListIndex;
     while ((domain = uDNS_GetNextSearchDomain(inOp->interfaceID, &inOp->searchListIndex, mDNSfalse)) != mDNSNULL)
     {
         if ((DomainNameLength(inOp->qname) - 1 + DomainNameLength(domain)) <= MAX_DOMAIN_NAME) break;
@@ -965,104 +698,5 @@ mDNSlocal const domainname * NextSearchDomain(QueryRecordOp *inOp)
     return domain;
 }
 
-#if MDNSRESPONDER_SUPPORTS(APPLE, UNICAST_DOTLOCAL)
-mDNSlocal mDNSBool DomainNameIsInSearchList(const domainname *inName, mDNSBool inExcludeLocal)
-{
-    const SearchListElem *      item;
-    int                         labelCount, domainLabelCount;
 
-    labelCount = CountLabels(inName);
-    for (item = SearchList; item; item = item->next)
-    {
-        if (inExcludeLocal && SameDomainName(&item->domain, &localdomain)) continue;
-        domainLabelCount = CountLabels(&item->domain);
-        if (labelCount >= domainLabelCount)
-        {
-            if (SameDomainName(&item->domain, SkipLeadingLabels(inName, (labelCount - domainLabelCount))))
-            {
-                return mDNStrue;
-            }
-        }
-    }
-    return mDNSfalse;
-}
-#endif
 
-#if MDNSRESPONDER_SUPPORTS(APPLE, WEB_CONTENT_FILTER)
-mDNSlocal void NotifyWebContentFilter(const ResourceRecord *inAnswer, uid_t inUID)
-{
-    if (WCFIsServerRunning)
-    {
-		const mDNS *const m = &mDNSStorage;
-
-        if (WCFIsServerRunning(m->WCF) && inAnswer->rdlength != 0)
-        {
-			struct sockaddr_storage addr;
-			addr.ss_len = 0;
-			if (inAnswer->rrtype == kDNSType_A || inAnswer->rrtype == kDNSType_AAAA)
-			{
-				if (inAnswer->rrtype == kDNSType_A)
-				{
-					struct sockaddr_in *const sin = (struct sockaddr_in *)&addr;
-					sin->sin_port = 0;
-					// Instead of this stupid call to putRData it would be much simpler to just assign the value in the sensible way, like this:
-					// sin->sin_addr.s_addr = inAnswer->rdata->u.ipv4.NotAnInteger;
-					if (!putRData(mDNSNULL, (mDNSu8 *)&sin->sin_addr, (mDNSu8 *)(&sin->sin_addr + sizeof(mDNSv4Addr)), inAnswer))
-						LogMsg("NotifyWebContentFilter: WCF AF_INET putRData failed");
-					else
-					{
-						addr.ss_len = sizeof (struct sockaddr_in);
-						addr.ss_family = AF_INET;
-					}
-				}
-				else if (inAnswer->rrtype == kDNSType_AAAA)
-				{
-					struct sockaddr_in6 *const sin6 = (struct sockaddr_in6 *)&addr;
-					sin6->sin6_port = 0;
-					// Instead of this stupid call to putRData it would be much simpler to just assign the value in the sensible way, like this:
-					// sin6->sin6_addr.__u6_addr.__u6_addr32[0] = inAnswer->rdata->u.ipv6.l[0];
-					// sin6->sin6_addr.__u6_addr.__u6_addr32[1] = inAnswer->rdata->u.ipv6.l[1];
-					// sin6->sin6_addr.__u6_addr.__u6_addr32[2] = inAnswer->rdata->u.ipv6.l[2];
-					// sin6->sin6_addr.__u6_addr.__u6_addr32[3] = inAnswer->rdata->u.ipv6.l[3];
-					if (!putRData(mDNSNULL, (mDNSu8 *)&sin6->sin6_addr, (mDNSu8 *)(&sin6->sin6_addr + sizeof(mDNSv6Addr)), inAnswer))
-						LogMsg("NotifyWebContentFilter: WCF AF_INET6 putRData failed");
-					else
-					{
-						addr.ss_len = sizeof (struct sockaddr_in6);
-						addr.ss_family = AF_INET6;
-					}
-				}
-				if (addr.ss_len)
-				{
-        			char name[MAX_ESCAPED_DOMAIN_NAME];
-        			ConvertDomainNameToCString(inAnswer->name, name);
-
-					debugf("NotifyWebContentFilter: Name %s, uid %u, addr length %d", name, inUID, addr.ss_len);
-					if (WCFNameResolvesToAddr)
-					{
-						WCFNameResolvesToAddr(m->WCF, name, (struct sockaddr *)&addr, inUID);
-					}
-				}
-			}
-			else if (inAnswer->rrtype == kDNSType_CNAME)
-			{
-				domainname cname;
-        		char name[MAX_ESCAPED_DOMAIN_NAME];
-				char cname_cstr[MAX_ESCAPED_DOMAIN_NAME];
-
-				if (!putRData(mDNSNULL, cname.c, (mDNSu8 *)(cname.c + MAX_DOMAIN_NAME), inAnswer))
-					LogMsg("NotifyWebContentFilter: WCF CNAME putRData failed");
-				else
-				{
-        			ConvertDomainNameToCString(inAnswer->name, name);
-					ConvertDomainNameToCString(&cname, cname_cstr);
-					if (WCFNameResolvesToAddr)
-					{
-						WCFNameResolvesToName(m->WCF, name, cname_cstr, inUID);
-					}
-				}
-			}
-        }
-    }
-}
-#endif

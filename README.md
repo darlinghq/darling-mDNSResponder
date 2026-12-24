@@ -2,7 +2,7 @@
 
 ## Upstream URL
 
-https://github.com/apple-oss-distributions/mDNSResponder/tree/mDNSResponder-1310.140.1
+https://github.com/apple-oss-distributions/mDNSResponder/tree/mDNSResponder-2881.120.11
 
 ## Updating Source
 

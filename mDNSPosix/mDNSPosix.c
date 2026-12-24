@@ -1,12 +1,12 @@
 /* -*- Mode: C; tab-width: 4; c-file-style: "bsd"; c-basic-offset: 4; fill-column: 108; indent-tabs-mode: nil; -*-
  *
- * Copyright (c) 2002-2019 Apple Inc. All rights reserved.
+ * Copyright (c) 2002-2025 Apple Inc. All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
  *
- *     http://www.apache.org/licenses/LICENSE-2.0
+ *     https://www.apache.org/licenses/LICENSE-2.0
  *
  * Unless required by applicable law or agreed to in writing, software
  * distributed under the License is distributed on an "AS IS" BASIS,
@@ -49,10 +49,19 @@
 #include <net/route.h>
 #include <net/if.h>
 #endif // USES_NETLINK
+#if defined(TARGET_OS_MAC) && TARGET_OS_MAC
+#include <netinet/in_var.h>
+#include <net/if_dl.h>
+#endif
+#if defined(TARGET_OS_LINUX) && TARGET_OS_LINUX
+#include <net/if_arp.h>
+#include <sys/ioctl.h>
+#include <linux/sockios.h>
+#endif
 
 #include "mDNSUNP.h"
 #include "GenLinkedList.h"
-#include "dnsproxy.h"
+#include "mdns_strict.h"
 
 // ***************************************************************************
 // Structures
@@ -86,6 +95,17 @@ mDNSlocal void requestReadEvents(PosixEventSource *eventSource,
 mDNSlocal mStatus stopReadOrWriteEvents(int fd, mDNSBool freeSource, mDNSBool removeSource, int flags);
 mDNSlocal void requestWriteEvents(PosixEventSource *eventSource,
                                      const char *taskName, mDNSPosixEventCallback callback, void *context);
+mDNSlocal void UDPReadCallback(int fd, void *context);
+mDNSlocal int SetupIPv4Socket(int fd);
+mDNSlocal int SetupIPv6Socket(int fd);
+
+// ***************************************************************************
+// Constants
+
+static const int kOn = 1;
+static const int kIntTwoFiveFive = 255;
+static const unsigned char kByteTwoFiveFive = 255;
+
 // ***************************************************************************
 // Functions
 
@@ -148,8 +168,8 @@ mDNSexport mStatus mDNSPlatformSendUDP(const mDNS *const m, const void *const ms
     struct sockaddr_storage to;
     PosixNetworkInterface * thisIntf = (PosixNetworkInterface *)(InterfaceID);
     int sendingsocket = -1;
+    struct sockaddr *sa = (struct sockaddr *)&to;
 
-    (void)src;  // Will need to use this parameter once we implement mDNSPlatformUDPSocket/mDNSPlatformUDPClose
     (void) useBackgroundTrafficClass;
 
     assert(m != NULL);
@@ -188,6 +208,78 @@ mDNSexport mStatus mDNSPlatformSendUDP(const mDNS *const m, const void *const ms
         sendingsocket             = thisIntf ? thisIntf->multicastSocket6 : m->p->unicastSocket6;
     }
 #endif
+    // In case we get some other address family, return an error, since it's not supported.
+    else
+    {
+        return kDNSServiceErr_BadParam;
+    }
+
+    // We don't open the socket until we get a send, because we don't know whether it's IPv4 or IPv6.
+    if (src)
+    {
+        if (src->events.fd == -1)
+        {
+            int sock = socket(sa->sa_family, SOCK_DGRAM, IPPROTO_UDP);
+            struct sockaddr_storage from;
+            socklen_t fromlen;
+            int times = 0;
+            uint16_t *pport;
+
+            if (sock < 0)
+            {
+                LogMsg("Can't create UDP socket: %s", strerror(errno));
+                return PosixErrorToStatus(errno);
+            }
+
+            // Randomize the port.
+            if (src->randomizePort)
+            {
+                memset(&from, 0, sizeof from);
+                if (sa->sa_family == AF_INET)
+                {
+                    ((struct sockaddr_in *)&from)->sin_family = AF_INET;
+                    fromlen = sizeof (struct sockaddr_in);
+                    pport = &((struct sockaddr_in *)&from)->sin_port;
+                    err = SetupIPv4Socket(sock);
+                    if (err) { return err; }
+                }
+                else
+                {
+                    ((struct sockaddr_in6 *)&from)->sin6_family = AF_INET6;
+                    fromlen = sizeof (struct sockaddr_in6);
+                    pport = &((struct sockaddr_in6 *)&from)->sin6_port;
+                    err = SetupIPv6Socket(sock);
+                    if (err) { return err; }
+                }
+#ifndef NOT_HAVE_SA_LEN
+                ((struct sockaddr *)&from)->sa_len = fromlen;
+#endif
+
+                while (times++ < 1000)
+                {
+                    *pport = 0xC000 + mDNSRandom(0x3FFF);
+                    if (bind(sock, (struct sockaddr *)&from, fromlen) >= 0)
+                    {
+                        src->port.NotAnInteger = *pport;
+                        src->events.fd = sock;
+                        break;
+                    }
+                    if (errno != EADDRINUSE)
+                    {
+                        LogMsg("Can't get randomized port: %s", strerror(errno));
+                        return PosixErrorToStatus(errno);
+                    }
+                }
+                if (src->events.fd == -1)
+                {
+                    LogMsg("Unable to get random port: too many tries.");
+                    return PosixErrorToStatus(EADDRINUSE);
+                }
+                requestReadEvents(&src->events, "mDNSPosix::UDPReadCallback", UDPReadCallback, src);
+            }
+        }
+        sendingsocket = src->events.fd;
+    }
 
     if (sendingsocket >= 0)
         err = sendto(sendingsocket, msg, (char*)end - (char*)msg, 0, (struct sockaddr *)&to, GET_SA_LEN(to));
@@ -218,15 +310,9 @@ mDNSlocal void TCPReadCallback(int fd, void *context)
 {
     TCPSocket *sock = context;
     (void)fd;
-    
-    if (sock->flags & kTCPSocketFlags_UseTLS)
-    {
-        // implement
-    }
-    else
-    {
+
+    // TLS reading is handled in mDNSPlatformTCPRead().
         sock->callback(sock, sock->context, mDNSfalse, sock->err);
-    }
 }
 
 mDNSlocal void tcpConnectCallback(int fd, void *context)
@@ -255,19 +341,40 @@ mDNSlocal void tcpConnectCallback(int fd, void *context)
                         sock->events.fd, result, strerror(result));
             }
             else
-            { 
+            {
                 LogMsg("ERROR: TCPConnectCallback - connect failed: socket %d: Error %d (%s)",
                        sock->events.fd, result, strerror(result));
             }
         }
         else
         {
+            if (sock->flags & kTCPSocketFlags_UseTLS) {
+#ifdef POSIX_HAS_TLS
+                sock->tls = mDNSPosixTLSClientStateCreate(sock);
+                if (sock->tls == mDNSNULL) {
+                    LogMsg("ERROR: TCPConnectCallback: TLS context state create failed");
+                    sock->err = mStatus_NoMemoryErr;
+                } else {
+                    if (!mDNSPosixTLSStart(sock)) {
+                        LogMsg("ERROR: TCPConnectCallback: TLS start failed");
+                        sock->err = mStatus_ConnFailed;
+                    }
+                }
+#else
+                // We shouldn't ever get here, because we should have already gotten an error when we created the
+                // socket.
+                LogMsg("Error: TCPSocketConnectCallback reached on TLS socket with no TLS support.");
+                sock->err = mStatus_ConnFailed;
+#endif
+            }
+            if (sock->err == 0) {
             // The connection succeeded.
             sock->connected = mDNStrue;
             // Select for read events.
             sock->events.fd = fd;
             requestReadEvents(&sock->events, "mDNSPosix::tcpConnectCallback", TCPReadCallback, sock);
         }
+    }
     }
 
     if (sock->callback)
@@ -278,11 +385,37 @@ mDNSlocal void tcpConnectCallback(int fd, void *context)
     }
 }
 
+// Searches the interface list looking for the named interface.
+// Returns a pointer to if it found, or NULL otherwise.
+mDNSlocal PosixNetworkInterface *SearchForInterfaceByName(mDNS *const m, const char *const intfName)
+{
+    PosixNetworkInterface *intf;
+
+    assert(m != NULL);
+    assert(intfName != NULL);
+
+    intf = (PosixNetworkInterface*)(m->HostInterfaces);
+    while ((intf != NULL) && (strcmp(intf->intfName, intfName) != 0))
+        intf = (PosixNetworkInterface *)(intf->coreIntf.next);
+
+    return intf;
+}
+
+mDNSlocal PosixNetworkInterface *SearchForInterfaceByIndex(mDNS *const m, const mDNSu32 index)
+{
+    PosixNetworkInterface *intf = (PosixNetworkInterface*)(m->HostInterfaces);
+    while (intf && (((mDNSu32)intf->index) != index))
+    {
+        intf = (PosixNetworkInterface *)(intf->coreIntf.next);
+    }
+    return intf;
+}
+
 // This routine is called when the main loop detects that data is available on a socket.
-mDNSlocal void SocketDataReady(mDNS *const m, PosixNetworkInterface *intf, int skt)
+mDNSlocal void SocketDataReady(mDNS *const m, const PosixNetworkInterface *intf, const int skt, UDPSocket *const sock)
 {
     mDNSAddr senderAddr, destAddr;
-    mDNSIPPort senderPort;
+    mDNSIPPort senderPort, destPort;
     ssize_t packetLen;
     DNSMessage packet;
     struct my_in_pktinfo packetInfo;
@@ -291,7 +424,6 @@ mDNSlocal void SocketDataReady(mDNS *const m, PosixNetworkInterface *intf, int s
     int flags;
     mDNSu8 ttl;
     mDNSBool reject;
-    const mDNSInterfaceID InterfaceID = intf ? intf->coreIntf.InterfaceID : NULL;
 
     assert(m    != NULL);
     assert(skt  >= 0);
@@ -303,7 +435,7 @@ mDNSlocal void SocketDataReady(mDNS *const m, PosixNetworkInterface *intf, int s
     if (packetLen >= 0)
     {
         SockAddrTomDNSAddr((struct sockaddr*)&from, &senderAddr, &senderPort);
-        SockAddrTomDNSAddr((struct sockaddr*)&packetInfo.ipi_addr, &destAddr, NULL);
+        SockAddrTomDNSAddr((struct sockaddr*)&packetInfo.ipi_addr, &destAddr, &destPort);
 
         // If we have broken IP_RECVDSTADDR functionality (so far
         // I've only seen this on OpenBSD) then apply a hack to
@@ -348,6 +480,29 @@ mDNSlocal void SocketDataReady(mDNS *const m, PosixNetworkInterface *intf, int s
             if      (packetInfo.ipi_ifname[0] != 0) reject = (strcmp(packetInfo.ipi_ifname, intf->intfName) != 0);
             else if (packetInfo.ipi_ifindex != -1) reject = (packetInfo.ipi_ifindex != intf->index);
 
+            // In case a unicast packet was received on an unexpected socket, i.e., a socket associated with an
+            // interface that doesn't match the interface on which the unicast packet was actually received, then
+            // instead of immediately rejecting it, pass the message to mDNSCoreReceive() with the actual interface ID
+            // instead of the ID of the interface with which the socket is associated.
+            if (reject && !mDNSAddrIsDNSMulticast(&destAddr))
+            {
+                const PosixNetworkInterface *realIntf = mDNSNULL;
+                if (packetInfo.ipi_ifname[0] != '\0')
+                {
+                    realIntf = SearchForInterfaceByName(m, packetInfo.ipi_ifname);
+                }
+                else if (packetInfo.ipi_ifindex != -1)
+                {
+                    realIntf = SearchForInterfaceByIndex(m, (mDNSu32)packetInfo.ipi_ifindex);
+                }
+                if (realIntf)
+                {
+                    debugf("SocketDataReady correcting receive interface from %s/%u to %s/%u",
+                        intf->intfName, intf->index, realIntf->intfName, realIntf->index);
+                    intf = realIntf;
+                    reject = mDNSfalse;
+                }
+            }
             if (reject)
             {
                 verbosedebugf("SocketDataReady ignored a packet from %#a to %#a on interface %s/%d expecting %#a/%s/%d/%d",
@@ -374,8 +529,17 @@ mDNSlocal void SocketDataReady(mDNS *const m, PosixNetworkInterface *intf, int s
     }
 
     if (packetLen >= 0)
+    {
+        const mDNSInterfaceID InterfaceID = intf ? intf->coreIntf.InterfaceID : NULL;
         mDNSCoreReceive(m, &packet, (mDNSu8 *)&packet + packetLen,
-                        &senderAddr, senderPort, &destAddr, MulticastDNSPort, InterfaceID);
+                        &senderAddr, senderPort, &destAddr, sock == mDNSNULL ? MulticastDNSPort : sock->port, InterfaceID, 0);
+    }
+}
+
+mDNSlocal void UDPReadCallback(int fd, void *context)
+{
+    extern mDNS mDNSStorage;
+    SocketDataReady(&mDNSStorage, NULL, fd, (UDPSocket *)context);
 }
 
 mDNSexport TCPSocket *mDNSPlatformTCPSocket(TCPSocketFlags flags, mDNSAddr_Type addrType, mDNSIPPort * port,
@@ -383,14 +547,14 @@ mDNSexport TCPSocket *mDNSPlatformTCPSocket(TCPSocketFlags flags, mDNSAddr_Type 
 {
     TCPSocket *sock;
     int len = sizeof (TCPSocket);
-    
+
     (void)useBackgroundTrafficClass;
 
     if (hostname)
     {
         len += sizeof (domainname);
     }
-    sock = malloc(len); 
+    sock = mdns_malloc(len);
 
     if (sock == NULL)
     {
@@ -398,20 +562,20 @@ mDNSexport TCPSocket *mDNSPlatformTCPSocket(TCPSocketFlags flags, mDNSAddr_Type 
         return NULL;
     }
     memset(sock, 0, sizeof *sock);
-    
+
     if (hostname)
     {
         sock->hostname = (domainname *)(sock + 1);
         LogMsg("mDNSPlatformTCPSocket: hostname %##s", hostname->c);
         AssignDomainName(sock->hostname, hostname);
     }
-    
+
     sock->events.fd = -1;
     if (!mDNSPosixTCPSocketSetup(&sock->events.fd, addrType, port, &sock->port))
     {
-      if (sock->events.fd != -1) close(sock->events.fd);
-      free(sock);
-      return mDNSNULL;
+        if (sock->events.fd != -1) close(sock->events.fd);
+        mdns_free(sock);
+        return mDNSNULL;
     }
 
     // Set up the other fields in the structure.
@@ -433,13 +597,13 @@ mDNSexport TCPSocket *mDNSPlatformTCPAccept(TCPSocketFlags flags, int fd)
 {
     TCPSocket *sock;
 
-    // XXX Add!
+    // In order to receive a TLS connection, use mDNSPlatformTCPListen().
     if (flags & kTCPSocketFlags_UseTLS)
     {
-    return mDNSNULL; // not supported yet.
+        return mDNSNULL;
     }
 
-    sock = (TCPSocket *) mDNSPlatformMemAllocateClear(sizeof *sock);
+    sock = mDNSPlatformMemAllocateClear(sizeof(*sock));
     if (!sock)
     {
         return mDNSNULL;
@@ -448,6 +612,7 @@ mDNSexport TCPSocket *mDNSPlatformTCPAccept(TCPSocketFlags flags, int fd)
     sock->events.fd = fd;
     sock->flags = flags;
     sock->connected = mDNStrue;
+
     return sock;
 }
 
@@ -456,7 +621,7 @@ mDNSlocal void tcpListenCallback(int fd, void *context)
 {
     TCPListener *listener = context;
     TCPSocket *sock;
-    
+
     sock = mDNSPosixDoTCPListenCallback(fd, listener->addressType, listener->socketFlags,
                                  listener->callback, listener->context);
     if (sock != NULL)
@@ -480,9 +645,9 @@ mDNSexport TCPListener *mDNSPlatformTCPListen(mDNSAddr_Type addrType, mDNSIPPort
         }
         return mDNSNULL;
     }
-    
+
     // Allocate a listener structure
-    ret = (TCPListener *) mDNSPlatformMemAllocateClear(sizeof *ret);
+    ret = (TCPListener *)mDNSPlatformMemAllocateClear(sizeof *ret);
     if (ret == NULL)
     {
         LogMsg("mDNSPlatformTCPListen: no memory for TCPListener struct.");
@@ -577,7 +742,7 @@ mDNSexport mStatus mDNSPlatformTCPConnect(TCPSocket *sock, const mDNSAddr *dst, 
 #else
             (void)iface;
 #endif // IPV6_BOUND_IF
-        }           
+        }
 #endif // SO_BINDTODEVICE
     }
 
@@ -614,12 +779,12 @@ mDNSexport mStatus mDNSPlatformTCPConnect(TCPSocket *sock, const mDNSAddr *dst, 
                     sock->events.fd, errno, strerror(errno));
         }
         else
-        { 
+        {
             LogMsg("ERROR: mDNSPlatformTCPConnect - connect failed: socket %d: Error %d (%s) length %d",
                    sock->events.fd, errno, strerror(errno), len);
         }
         return mStatus_ConnFailed;
-    }       
+    }
 
     LogMsg("NOTE: mDNSPlatformTCPConnect completed synchronously");
     return mStatus_NoError;
@@ -633,20 +798,23 @@ mDNSexport void mDNSPlatformTCPCloseConnection(TCPSocket *sock)
         stopReadOrWriteEvents(sock->events.fd, mDNSfalse, mDNStrue,
                               PosixEventFlag_Read | PosixEventFlag_Write);
         close(sock->events.fd);
-        free(sock);
+        mdns_free(sock);
     }
 }
 
-mDNSexport long mDNSPlatformReadTCP(TCPSocket *sock, void *buf, unsigned long buflen, mDNSBool * closed)
+mDNSexport long mDNSPlatformReadTCP(TCPSocket *sock, void *buf, unsigned long buflen, mDNSBool *closed)
 {
     ssize_t nread;
-    
+
     *closed = mDNSfalse;
     if (sock->flags & kTCPSocketFlags_UseTLS)
     {
-        // Implement...
-        nread = -1;
+#ifdef POSIX_HAS_TLS
+        nread = mDNSPosixTLSRead(sock, buf, buflen, closed);
+#else
+        nread = mStatus_ConnFailed;
         *closed = mDNStrue;
+#endif
     } else {
         nread = mDNSPosixReadTCP(sock->events.fd, buf, buflen, closed);
     }
@@ -679,8 +847,11 @@ mDNSexport long mDNSPlatformWriteTCP(TCPSocket *sock, const char *msg, unsigned 
 {
     if (sock->flags & kTCPSocketFlags_UseTLS)
     {
-        // implement
-        return -1;
+#ifdef POSIX_HAS_TLS
+        return mDNSPosixTLSWrite(sock, msg, len);
+#else
+        return mStatus_ConnFailed;
+#endif
     }
     else
     {
@@ -690,13 +861,24 @@ mDNSexport long mDNSPlatformWriteTCP(TCPSocket *sock, const char *msg, unsigned 
 
 mDNSexport UDPSocket *mDNSPlatformUDPSocket(mDNSIPPort port)
 {
-    (void)port;         // Unused
-    return NULL;
+    mDNSBool randomizePort = mDNSIPPortIsZero(port);
+    UDPSocket *p = callocL("UDPSocket", sizeof(UDPSocket));
+    if (!p) { LogMsg("mDNSPlatformUDPSocket: memory exhausted"); return(mDNSNULL); }
+    p->randomizePort = randomizePort;
+    p->port = port;
+    p->events.fd = -1;
+    return(p);
 }
 
-mDNSexport void           mDNSPlatformUDPClose(UDPSocket *sock)
+mDNSexport void mDNSPlatformUDPClose(UDPSocket *sock)
 {
-    (void)sock;         // Unused
+    if (sock && sock->events.fd != -1)
+    {
+        stopReadOrWriteEvents(sock->events.fd, mDNSfalse, mDNStrue,
+                              PosixEventFlag_Read | PosixEventFlag_Write);
+        close(sock->events.fd);
+        mdns_free(sock);
+    }
 }
 
 mDNSexport void mDNSPlatformUpdateProxyList(const mDNSInterfaceID InterfaceID)
@@ -828,22 +1010,6 @@ mDNSexport int ParseDNSServers(mDNS *m, const char *filePath)
     return (numOfServers > 0) ? 0 : -1;
 }
 
-// Searches the interface list looking for the named interface.
-// Returns a pointer to if it found, or NULL otherwise.
-mDNSlocal PosixNetworkInterface *SearchForInterfaceByName(mDNS *const m, const char *intfName)
-{
-    PosixNetworkInterface *intf;
-
-    assert(m != NULL);
-    assert(intfName != NULL);
-
-    intf = (PosixNetworkInterface*)(m->HostInterfaces);
-    while ((intf != NULL) && (strcmp(intf->intfName, intfName) != 0))
-        intf = (PosixNetworkInterface *)(intf->coreIntf.next);
-
-    return intf;
-}
-
 mDNSexport mDNSInterfaceID mDNSPlatformInterfaceIDfromInterfaceIndex(mDNS *const m, mDNSu32 index)
 {
     PosixNetworkInterface *intf;
@@ -854,10 +1020,7 @@ mDNSexport mDNSInterfaceID mDNSPlatformInterfaceIDfromInterfaceIndex(mDNS *const
     if (index == kDNSServiceInterfaceIndexP2P      ) return(mDNSInterface_P2P);
     if (index == kDNSServiceInterfaceIndexAny      ) return(mDNSInterface_Any);
 
-    intf = (PosixNetworkInterface*)(m->HostInterfaces);
-    while ((intf != NULL) && (mDNSu32) intf->index != index)
-        intf = (PosixNetworkInterface *)(intf->coreIntf.next);
-
+    intf = (PosixNetworkInterface*)SearchForInterfaceByIndex(m, index);
     return (mDNSInterfaceID) intf;
 }
 
@@ -892,7 +1055,7 @@ mDNSlocal void FreePosixNetworkInterface(PosixNetworkInterface *intf)
 {
     int rv;
     assert(intf != NULL);
-    if (intf->intfName != NULL) free((void *)intf->intfName);
+    if (intf->intfName != NULL) mdns_free(intf->intfName);
     if (intf->multicastSocket4 != -1)
     {
         rv = close(intf->multicastSocket4);
@@ -929,15 +1092,50 @@ mDNSlocal void ClearInterfaceList(mDNS *const m)
     num_pkts_rejected = 0;
 }
 
+mDNSlocal int SetupIPv6Socket(int fd)
+{
+    int err;
+
+    #if defined(IPV6_PKTINFO)
+    err = setsockopt(fd, IPPROTO_IPV6, IPV6_2292_PKTINFO, &kOn, sizeof(kOn));
+    if (err < 0) { err = errno; perror("setsockopt - IPV6_PKTINFO"); }
+    #else
+        #warning This platform has no way to get the destination interface information for IPv6 -- will only work for single-homed hosts
+    #endif
+    return err;
+}
+
+mDNSlocal int SetupIPv4Socket(int fd)
+{
+    int err;
+
+#if defined(IP_PKTINFO)                                 // Linux
+    err = setsockopt(fd, IPPROTO_IP, IP_PKTINFO, &kOn, sizeof(kOn));
+    if (err < 0) { err = errno; perror("setsockopt - IP_PKTINFO"); }
+#elif defined(IP_RECVDSTADDR) || defined(IP_RECVIF)     // BSD and Solaris
+#if defined(IP_RECVDSTADDR)
+    err = setsockopt(fd, IPPROTO_IP, IP_RECVDSTADDR, &kOn, sizeof(kOn));
+    if (err < 0) { err = errno; perror("setsockopt - IP_RECVDSTADDR"); }
+#endif
+#if defined(IP_RECVIF)
+    if (err == 0)
+    {
+        err = setsockopt(fd, IPPROTO_IP, IP_RECVIF, &kOn, sizeof(kOn));
+        if (err < 0) { err = errno; perror("setsockopt - IP_RECVIF"); }
+    }
+#endif
+#else
+#warning This platform has no way to get the destination interface information -- will only work for single-homed hosts
+#endif
+    return err;
+}
+
 // Sets up a send/receive socket.
 // If mDNSIPPort port is non-zero, then it's a multicast socket on the specified interface
 // If mDNSIPPort port is zero, then it's a randomly assigned port number, used for sending unicast queries
 mDNSlocal int SetupSocket(struct sockaddr *intfAddr, mDNSIPPort port, int interfaceIndex, int *sktPtr)
 {
     int err = 0;
-    static const int kOn = 1;
-    static const int kIntTwoFiveFive = 255;
-    static const unsigned char kByteTwoFiveFive = 255;
     const mDNSBool JoinMulticastGroup = (port.NotAnInteger != 0);
 
     (void) interfaceIndex;  // This parameter unused on plaforms that don't have IPv6
@@ -996,24 +1194,7 @@ mDNSlocal int SetupSocket(struct sockaddr *intfAddr, mDNSIPPort port, int interf
         struct sockaddr_in bindAddr;
         if (err == 0)
         {
-            #if defined(IP_PKTINFO)                                 // Linux
-            err = setsockopt(*sktPtr, IPPROTO_IP, IP_PKTINFO, &kOn, sizeof(kOn));
-            if (err < 0) { err = errno; perror("setsockopt - IP_PKTINFO"); }
-            #elif defined(IP_RECVDSTADDR) || defined(IP_RECVIF)     // BSD and Solaris
-                #if defined(IP_RECVDSTADDR)
-            err = setsockopt(*sktPtr, IPPROTO_IP, IP_RECVDSTADDR, &kOn, sizeof(kOn));
-            if (err < 0) { err = errno; perror("setsockopt - IP_RECVDSTADDR"); }
-                #endif
-                #if defined(IP_RECVIF)
-            if (err == 0)
-            {
-                err = setsockopt(*sktPtr, IPPROTO_IP, IP_RECVIF, &kOn, sizeof(kOn));
-                if (err < 0) { err = errno; perror("setsockopt - IP_RECVIF"); }
-            }
-                #endif
-            #else
-                #warning This platform has no way to get the destination interface information -- will only work for single-homed hosts
-            #endif
+            err = SetupIPv4Socket(*sktPtr);
         }
     #if defined(IP_RECVTTL)                                 // Linux
         if (err == 0)
@@ -1072,15 +1253,9 @@ mDNSlocal int SetupSocket(struct sockaddr *intfAddr, mDNSIPPort port, int interf
     {
         struct ipv6_mreq imr6;
         struct sockaddr_in6 bindAddr6;
-    #if defined(IPV6_PKTINFO)
-        if (err == 0)
-        {
-            err = setsockopt(*sktPtr, IPPROTO_IPV6, IPV6_2292_PKTINFO, &kOn, sizeof(kOn));
-            if (err < 0) { err = errno; perror("setsockopt - IPV6_PKTINFO"); }
+        if (err == 0) {
+            err = SetupIPv6Socket(*sktPtr);
         }
-    #else
-        #warning This platform has no way to get the destination interface information for IPv6 -- will only work for single-homed hosts
-    #endif
     #if defined(IPV6_HOPLIMIT)
         if (err == 0)
         {
@@ -1181,7 +1356,8 @@ mDNSlocal int SetupSocket(struct sockaddr *intfAddr, mDNSIPPort port, int interf
 
 // Creates a PosixNetworkInterface for the interface whose IP address is
 // intfAddr and whose name is intfName and registers it with mDNS core.
-mDNSlocal int SetupOneInterface(mDNS *const m, struct sockaddr *intfAddr, struct sockaddr *intfMask, const char *intfName, int intfIndex)
+mDNSlocal int SetupOneInterface(mDNS *const m, struct sockaddr *intfAddr, struct sockaddr *intfMask,
+    const mDNSu8 *intfHaddr, mDNSu16 intfHlen, const char *intfName, int intfIndex)
 {
     int err = 0;
     PosixNetworkInterface *intf;
@@ -1190,10 +1366,11 @@ mDNSlocal int SetupOneInterface(mDNS *const m, struct sockaddr *intfAddr, struct
     assert(m != NULL);
     assert(intfAddr != NULL);
     assert(intfName != NULL);
+    assert(intfHaddr != NULL || intfHlen == 0);
     assert(intfMask != NULL);
 
     // Allocate the interface structure itself.
-    intf = (PosixNetworkInterface*)calloc(1, sizeof(*intf));
+    intf = (PosixNetworkInterface*)mdns_calloc(1, sizeof(*intf));
     if (intf == NULL) { assert(0); err = ENOMEM; }
 
     // And make a copy of the intfName.
@@ -1216,7 +1393,7 @@ mDNSlocal int SetupOneInterface(mDNS *const m, struct sockaddr *intfAddr, struct
         memcpy(intf->intfName, intfName, len - 1);
         intfName[len - 1] = 0;
 #else
-        intf->intfName = strdup(intfName);
+        intf->intfName = mdns_strdup(intfName);
         if (intf->intfName == NULL) { assert(0); err = ENOMEM; }
 #endif
     }
@@ -1226,9 +1403,19 @@ mDNSlocal int SetupOneInterface(mDNS *const m, struct sockaddr *intfAddr, struct
         // Set up the fields required by the mDNS core.
         SockAddrTomDNSAddr(intfAddr, &intf->coreIntf.ip, NULL);
         SockAddrTomDNSAddr(intfMask, &intf->coreIntf.mask, NULL);
+        if (intfHlen == sizeof(intf->coreIntf.MAC.b))
+        {
+            mDNSPlatformMemCopy(intf->coreIntf.MAC.b, intfHaddr, sizeof(intf->coreIntf.MAC.b));
+
+            // Configure primary MAC address.
+            // Ideally, we would pick the default route interface with the lowest metric (see mDNSWin32).
+            // For now, simply assume the first one that we find is the primary one (see mDNSMacOSX).
+            if (mDNSSameEthAddress(&m->PrimaryMAC, &zeroEthAddr))
+                mDNSPlatformMemCopy(&m->PrimaryMAC, &intf->coreIntf.MAC, sizeof(m->PrimaryMAC));
+        }
 
         //LogMsg("SetupOneInterface: %#a %#a",  &intf->coreIntf.ip,  &intf->coreIntf.mask);
-        strncpy(intf->coreIntf.ifname, intfName, sizeof(intf->coreIntf.ifname));
+        mDNSPlatformStrLCopy(intf->coreIntf.ifname, intfName, sizeof(intf->coreIntf.ifname));
         intf->coreIntf.ifname[sizeof(intf->coreIntf.ifname)-1] = 0;
 
         intf->coreIntf.Advertise = m->AdvertiseLocalAddresses;
@@ -1338,12 +1525,54 @@ mDNSlocal int SetupInterfaceList(mDNS *const m)
                 }
                 else
                 {
-                    if (SetupOneInterface(m, i->ifa_addr, i->ifa_netmask, i->ifa_name, ifIndex) == 0)
+#define ethernet_addr_len 6
+                    uint8_t hwaddr[ethernet_addr_len];
+                    int hwaddr_len = 0;
+
+#if defined(TARGET_OS_LINUX) && TARGET_OS_LINUX
+                    struct ifreq ifr;
+                    int sockfd = socket(AF_INET6, SOCK_DGRAM, 0);
+                    if (sockfd >= 0)
+                    {
+                        /* Add hardware address */
+                        memcpy(ifr.ifr_name, i->ifa_name, IFNAMSIZ);
+                        if (ioctl(sockfd, SIOCGIFHWADDR, &ifr) != -1)
+                        {
+                            if (ifr.ifr_hwaddr.sa_family == ARPHRD_ETHER)
+                            {
+                                memcpy(hwaddr, ifr.ifr_hwaddr.sa_data, ethernet_addr_len);
+                                hwaddr_len = ethernet_addr_len;
+                            }
+                        }
+                        close(sockfd);
+                    }
+                    else
+                    {
+                        memset(hwaddr, 0, sizeof(hwaddr));
+                    }
+#endif // TARGET_OS_LINUX
+
+#if defined(TARGET_OS_MAC) && TARGET_OS_MAC
+                    for (struct ifaddrs *hw_scan = intfList; hw_scan != NULL; hw_scan = hw_scan->ifa_next)
+                    {
+                        if (hw_scan->ifa_addr != NULL &&
+                            hw_scan->ifa_addr->sa_family == AF_LINK && !strcmp(hw_scan->ifa_name, i->ifa_name))
+                        {
+                            struct sockaddr_dl *sdl = (struct sockaddr_dl *)hw_scan->ifa_addr;
+                            if (sdl->sdl_alen == ethernet_addr_len)
+                            {
+                                hwaddr_len = ethernet_addr_len;
+                                memcpy(hwaddr, LLADDR(sdl), hwaddr_len);
+                            }
+                            break;
+                        }
+                    }
+#endif
+                    if (SetupOneInterface(m, i->ifa_addr, i->ifa_netmask,
+                                          hwaddr, hwaddr_len, i->ifa_name, ifIndex) == 0)
                     {
                         if (i->ifa_addr->sa_family == AF_INET)
-                        {
                             foundav4 = mDNStrue;
-                        }
                     }
                 }
             }
@@ -1356,10 +1585,8 @@ mDNSlocal int SetupInterfaceList(mDNS *const m)
         // In the interim, we skip loopback interface only if we found at least one v4 interface to use
         // if ((m->HostInterfaces == NULL) && (firstLoopback != NULL))
         if (!foundav4 && firstLoopback)
-        {
-            (void)SetupOneInterface(m, firstLoopback->ifa_addr, firstLoopback->ifa_netmask, firstLoopback->ifa_name,
-                                    firstLoopbackIndex);
-        }
+            (void) SetupOneInterface(m, firstLoopback->ifa_addr, firstLoopback->ifa_netmask,
+                NULL, 0, firstLoopback->ifa_name, firstLoopbackIndex);
     }
 
     // Clean up.
@@ -1372,7 +1599,7 @@ mDNSlocal int SetupInterfaceList(mDNS *const m)
     {
         PosixNetworkInterface *pi = *ri;
         if (utc - pi->LastSeen < 60) ri = (PosixNetworkInterface **)&pi->coreIntf.next;
-        else { *ri = (PosixNetworkInterface *)pi->coreIntf.next; free(pi); }
+        else { *ri = (PosixNetworkInterface *)pi->coreIntf.next; mdns_free(pi); }
     }
 
     return err;
@@ -1400,7 +1627,7 @@ mDNSlocal mStatus OpenIfNotifySocket(int *pFD)
     /* Subscribe the socket to Link & IP addr notifications. */
     mDNSPlatformMemZero(&snl, sizeof snl);
     snl.nl_family = AF_NETLINK;
-    snl.nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR;
+    snl.nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR;
     ret = bind(sock, (struct sockaddr *) &snl, sizeof snl);
     if (0 == ret)
         *pFD = sock;
@@ -1411,87 +1638,160 @@ mDNSlocal mStatus OpenIfNotifySocket(int *pFD)
 }
 
 #if MDNS_DEBUGMSGS
-mDNSlocal void      PrintNetLinkMsg(const struct nlmsghdr *pNLMsg)
+#define CASE_ENUM_NAME(name) case name: return #name;
+mDNSlocal char const * NLMsgTypeName(uint16_t type)
 {
-    const char *kNLMsgTypes[] = { "", "NLMSG_NOOP", "NLMSG_ERROR", "NLMSG_DONE", "NLMSG_OVERRUN" };
-    const char *kNLRtMsgTypes[] = { "RTM_NEWLINK", "RTM_DELLINK", "RTM_GETLINK", "RTM_NEWADDR", "RTM_DELADDR", "RTM_GETADDR" };
-
-    printf("nlmsghdr len=%d, type=%s, flags=0x%x\n", pNLMsg->nlmsg_len,
-           pNLMsg->nlmsg_type < RTM_BASE ? kNLMsgTypes[pNLMsg->nlmsg_type] : kNLRtMsgTypes[pNLMsg->nlmsg_type - RTM_BASE],
-           pNLMsg->nlmsg_flags);
-
-    if (RTM_NEWLINK <= pNLMsg->nlmsg_type && pNLMsg->nlmsg_type <= RTM_GETLINK)
+    switch (type)
     {
-        struct ifinfomsg    *pIfInfo = (struct ifinfomsg*) NLMSG_DATA(pNLMsg);
-        printf("ifinfomsg family=%d, type=%d, index=%d, flags=0x%x, change=0x%x\n", pIfInfo->ifi_family,
-               pIfInfo->ifi_type, pIfInfo->ifi_index, pIfInfo->ifi_flags, pIfInfo->ifi_change);
-
+        CASE_ENUM_NAME(NLMSG_NOOP);
+        CASE_ENUM_NAME(NLMSG_ERROR);
+        CASE_ENUM_NAME(NLMSG_DONE);
+        CASE_ENUM_NAME(NLMSG_OVERRUN);
+        CASE_ENUM_NAME(RTM_NEWLINK);
+        CASE_ENUM_NAME(RTM_DELLINK);
+        CASE_ENUM_NAME(RTM_NEWADDR);
+        CASE_ENUM_NAME(RTM_DELADDR);
     }
-    else if (RTM_NEWADDR <= pNLMsg->nlmsg_type && pNLMsg->nlmsg_type <= RTM_GETADDR)
-    {
-        struct ifaddrmsg    *pIfAddr = (struct ifaddrmsg*) NLMSG_DATA(pNLMsg);
-        printf("ifaddrmsg family=%d, index=%d, flags=0x%x\n", pIfAddr->ifa_family,
-               pIfAddr->ifa_index, pIfAddr->ifa_flags);
-    }
-    printf("\n");
+    return "???";
 }
+mDNSlocal char const * IFATypeName(unsigned short type)
+{
+    switch (type)
+    {
+        CASE_ENUM_NAME(IFA_ADDRESS);
+        CASE_ENUM_NAME(IFA_LOCAL);
+        CASE_ENUM_NAME(IFA_LABEL);
+        CASE_ENUM_NAME(IFA_BROADCAST);
+        CASE_ENUM_NAME(IFA_ANYCAST);
+        CASE_ENUM_NAME(IFA_CACHEINFO);
+        CASE_ENUM_NAME(IFA_MULTICAST);
+        CASE_ENUM_NAME(IFA_FLAGS);
+    }
+    return "???";
+}
+#undef CASE_ENUM_NAME
 #endif
 
-mDNSlocal mDNSu32       ProcessRoutingNotification(int sd)
+mDNSlocal void MarkInterfaceMask(mDNSu32 *mask, int ifindex)
+{
+    // Valid interface indices are > 0, but might be >= 32.
+    // Use bit 0 to represent any out-of-range interface.
+    *mask |= (0 < ifindex && ifindex < 32) ? (mDNSu32)1 << ifindex : 1;
+}
+
+mDNSlocal mDNSu32 ProcessRoutingNotification(int sd, mDNS *m)
 // Read through the messages on sd and if any indicate that any interface records should
 // be torn down and rebuilt, return affected indices as a bitmask. Otherwise return 0.
 {
     ssize_t readCount;
     char buff[4096];
-    struct nlmsghdr         *pNLMsg = (struct nlmsghdr*) buff;
+    struct nlmsghdr *pNLMsg;
+    int len;
     mDNSu32 result = 0;
 
-    // The structure here is more complex than it really ought to be because,
-    // unfortunately, there's no good way to size a buffer in advance large
-    // enough to hold all pending data and so avoid message fragmentation.
-    // (Note that FIONREAD is not supported on AF_NETLINK.)
-
-    readCount = read(sd, buff, sizeof buff);
-    while (1)
+    readCount = recv(sd, buff, sizeof(buff), MSG_TRUNC);
+    if (readCount < 0)
     {
-        // Make sure we've got an entire nlmsghdr in the buffer, and payload, too.
-        // If not, discard already-processed messages in buffer and read more data.
-        if (((char*) &pNLMsg[1] > (buff + readCount)) ||    // i.e. *pNLMsg extends off end of buffer
-            ((char*) pNLMsg + pNLMsg->nlmsg_len > (buff + readCount)))
-        {
-            if (buff < (char*) pNLMsg)      // we have space to shuffle
-            {
-                // discard processed data
-                readCount -= ((char*) pNLMsg - buff);
-                memmove(buff, pNLMsg, readCount);
-                pNLMsg = (struct nlmsghdr*) buff;
+        LogMsg("netlink recv failed: %s", strerror(errno));
+        return 0;
+    }
+    if (readCount > (ssize_t)sizeof(buff))
+    {
+        LogMsg("netlink recv truncated: %ld", (long int)readCount);
+        return UINT32_MAX; // assume we have missed a relevant event
+    }
 
-                // read more data
-                readCount += read(sd, buff + readCount, sizeof buff - readCount);
-                continue;                   // spin around and revalidate with new readCount
-            }
-            else
-                break;  // Otherwise message does not fit in buffer
-        }
+    pNLMsg = (struct nlmsghdr *)buff;
+    len = (int)readCount;
+    while (NLMSG_OK(pNLMsg, len))
+    {
+        debugf("nlmsghdr ofs=%d len=%d, type=%s(%d), flags=0x%x",
+            (char const *)pNLMsg - buff, pNLMsg->nlmsg_len,
+            NLMsgTypeName(pNLMsg->nlmsg_type), pNLMsg->nlmsg_type, pNLMsg->nlmsg_flags);
+
+        if (pNLMsg->nlmsg_type == RTM_NEWLINK || pNLMsg->nlmsg_type == RTM_DELLINK)
+        {
+            struct ifinfomsg *pIfInfo = NLMSG_DATA(pNLMsg);
 
 #if MDNS_DEBUGMSGS
-        PrintNetLinkMsg(pNLMsg);
+            struct rtattr *pRta = IFLA_RTA(pIfInfo);
+            int rlen = pNLMsg->nlmsg_len;
+            debugf("ifinfomsg family=%d, type=%d, index=%d, flags=0x%x, change=0x%x",
+                pIfInfo->ifi_family, pIfInfo->ifi_type, pIfInfo->ifi_index,
+                pIfInfo->ifi_flags, pIfInfo->ifi_change);
+            while (RTA_OK(pRta, rlen))
+            {
+                debugf("rtattr type=???" "(%d) [%d bytes]", pRta->rta_type, RTA_PAYLOAD(pRta));
+                pRta = RTA_NEXT(pRta, rlen);
+            }
 #endif
 
-        // Process the NetLink message
-        if (pNLMsg->nlmsg_type == RTM_GETLINK || pNLMsg->nlmsg_type == RTM_NEWLINK)
-            result |= 1 << ((struct ifinfomsg*) NLMSG_DATA(pNLMsg))->ifi_index;
-        else if (pNLMsg->nlmsg_type == RTM_DELADDR || pNLMsg->nlmsg_type == RTM_NEWADDR)
-            result |= 1 << ((struct ifaddrmsg*) NLMSG_DATA(pNLMsg))->ifa_index;
-
-        // Advance pNLMsg to the next message in the buffer
-        if ((pNLMsg->nlmsg_flags & NLM_F_MULTI) != 0 && pNLMsg->nlmsg_type != NLMSG_DONE)
-        {
-            ssize_t len = readCount - ((char*)pNLMsg - buff);
-            pNLMsg = NLMSG_NEXT(pNLMsg, len);
+            MarkInterfaceMask(&result, pIfInfo->ifi_index);
         }
-        else
-            break;  // all done!
+        else if (pNLMsg->nlmsg_type == RTM_NEWADDR || pNLMsg->nlmsg_type == RTM_DELADDR)
+        {
+            struct ifaddrmsg *pIfAddr = NLMSG_DATA(pNLMsg);
+            struct rtattr *pRta = IFA_RTA(pIfAddr);
+            int rlen = pNLMsg->nlmsg_len;
+            mDNSAddr addr = { mDNSAddrType_None };
+            mDNSBool ignore = mDNSfalse;
+
+            debugf("ifaddrmsg family=%d, prefixlen=%d, flags=0x%x, scope=%d, index=%d",
+                pIfAddr->ifa_family, pIfAddr->ifa_prefixlen, pIfAddr->ifa_flags, pIfAddr->ifa_scope, pIfAddr->ifa_index);
+            while (RTA_OK(pRta, rlen))
+            {
+                if (pRta->rta_type == IFA_ADDRESS)
+                {
+                    if (pIfAddr->ifa_family == AF_INET)
+                    {
+                        addr.type = mDNSAddrType_IPv4;
+                        addr.ip.v4 = *(mDNSv4Addr *)RTA_DATA(pRta);
+                    }
+#if HAVE_IPV6
+                    else if (pIfAddr->ifa_family == AF_INET6)
+                    {
+                        addr.type = mDNSAddrType_IPv6;
+                        addr.ip.v6 = *(mDNSv6Addr *)RTA_DATA(pRta);
+                    }
+#endif
+#if MDNS_DEBUGMSGS
+                    debugf("rtattr type=IFA_ADDRESS(%d) %#a", pRta->rta_type, &addr);
+#endif
+                }
+                else if (pRta->rta_type == IFA_FLAGS)
+                {
+                    debugf("rtattr type=IFA_FLAGS(%d) 0x%" PRIx32, pRta->rta_type, *(uint32_t *)RTA_DATA(pRta));
+                }
+                else
+                {
+                    debugf("rtattr type=%s(%d) [%d bytes]", IFATypeName(pRta->rta_type), pRta->rta_type, RTA_PAYLOAD(pRta));
+                }
+                pRta = RTA_NEXT(pRta, rlen);
+            }
+
+            // The kernel appears to periodically send RTM_NEWADDR events for IPv6 addresses that
+            // we already know about; in practice this has been observed as frequently as multiple
+            // times per minute and may be releated to receiving a RA. We don't want to completely
+            // rebuild and re-advertise all our host records in this case.
+            if (pNLMsg->nlmsg_type == RTM_NEWADDR && addr.type != mDNSAddrType_None)
+            {
+                PosixNetworkInterface *intf = (PosixNetworkInterface *)m->HostInterfaces;
+                while (intf != NULL)
+                {
+                    if ((mDNSu32)intf->index == pIfAddr->ifa_index && mDNSSameAddress(&intf->coreIntf.ip, &addr))
+                    {
+                        debugf("RTM_NEWADDR matches existing %s address, ignoring", intf->intfName);
+                        ignore = mDNStrue;
+                        break;
+                    }
+                    intf = (PosixNetworkInterface *)intf->coreIntf.next;
+                }
+            }
+
+            if (!ignore) MarkInterfaceMask(&result, pIfAddr->ifa_index);
+        }
+
+        pNLMsg = NLMSG_NEXT(pNLMsg, len);
     }
 
     return result;
@@ -1526,7 +1826,7 @@ mDNSlocal void      PrintRoutingSocketMsg(const struct ifa_msghdr *pRSMsg)
 }
 #endif
 
-mDNSlocal mDNSu32       ProcessRoutingNotification(int sd)
+mDNSlocal mDNSu32 ProcessRoutingNotification(int sd, mDNS *m)
 // Read through the messages on sd and if any indicate that any interface records should
 // be torn down and rebuilt, return affected indices as a bitmask. Otherwise return 0.
 {
@@ -1534,6 +1834,8 @@ mDNSlocal mDNSu32       ProcessRoutingNotification(int sd)
     char buff[4096];
     struct ifa_msghdr       *pRSMsg = (struct ifa_msghdr*) buff;
     mDNSu32 result = 0;
+
+    (void)m; // Unused
 
     readCount = read(sd, buff, sizeof buff);
     if (readCount < (ssize_t) sizeof(struct ifa_msghdr))
@@ -1573,7 +1875,7 @@ mDNSlocal void InterfaceChangeCallback(int fd, void *context)
 
     do
     {
-        changedInterfaces |= ProcessRoutingNotification(pChgRec->NotifySD);
+        changedInterfaces |= ProcessRoutingNotification(pChgRec->NotifySD, pChgRec->mDNS);
     }
     while (0 < select(pChgRec->NotifySD + 1, &readFDs, (fd_set*) NULL, (fd_set*) NULL, &zeroTimeout));
 
@@ -1657,10 +1959,12 @@ mDNSexport mStatus mDNSPlatformInit(mDNS *const m)
     // Tell mDNS core about the network interfaces on this machine.
     if (err == mStatus_NoError) err = SetupInterfaceList(m);
 
+#ifndef UNICAST_DISABLED
     // Tell mDNS core about DNS Servers
     mDNS_Lock(m);
     if (err == mStatus_NoError) ParseDNSServers(m, uDNS_SERVERS_FILE);
     mDNS_Unlock(m);
+#endif
 
     if (err == mStatus_NoError)
     {
@@ -1672,6 +1976,11 @@ mDNSexport mStatus mDNSPlatformInit(mDNS *const m)
             err = mStatus_NoError;
         }
     }
+
+#if POSIX_HAS_TLS
+    // Use the SRP TLS shim.
+    mDNSPosixTLSInit();
+#endif
 
     // We don't do asynchronous initialization on the Posix platform, so by the time
     // we get here the setup will already have succeeded or failed.  If it succeeded,
@@ -1742,26 +2051,9 @@ mDNSexport void    mDNSPlatformUnlock (const mDNS *const m)
 #pragma mark ***** Strings
 #endif
 
-mDNSexport mDNSu32  mDNSPlatformStrLCopy(void *dst, const void *src, mDNSu32 len)
+mDNSexport void    mDNSPlatformStrLCopy(void *dst, const void *src, mDNSu32 len)
 {
-#if HAVE_STRLCPY
-    return ((mDNSu32)strlcpy((char *)dst, (const char *)src, len));
-#else
-    size_t srcLen;
-
-    srcLen = strlen((const char *)src);
-    if (srcLen < len)
-    {
-        memcpy(dst, src, srcLen + 1);
-    }
-    else if (len > 0)
-    {
-        memcpy(dst, src, len - 1);
-        ((char *)dst)[len - 1] = '\0';
-    }
-
-    return ((mDNSu32)srcLen);
-#endif
+    mdns_strlcpy((char *)dst, (const char *)src, len);
 }
 
 // mDNS core calls this routine to get the length of a C string.
@@ -1809,16 +2101,6 @@ mDNSexport mDNSu8 *DNSProxySetAttributes(DNSQuestion *q, DNSMessageHeader *h, DN
     return ptr;
 }
 
-mDNSexport void DNSProxyInit(mDNSu32 IpIfArr[], mDNSu32 OpIf)
-{
-    (void) IpIfArr;
-    (void) OpIf;
-}
-
-mDNSexport void DNSProxyTerminate(void)
-{
-}
-
 // mDNS core calls this routine to clear blocks of memory.
 // On the Posix platform this is a simple wrapper around ANSI C memset.
 mDNSexport void  mDNSPlatformMemZero(void *dst, mDNSu32 len)
@@ -1828,7 +2110,7 @@ mDNSexport void  mDNSPlatformMemZero(void *dst, mDNSu32 len)
 
 #if !MDNS_MALLOC_DEBUGGING
 mDNSexport void *mDNSPlatformMemAllocate(mDNSu32 len)      { return(mallocL("mDNSPlatformMemAllocate", len)); }
-mDNSexport void *mDNSPlatformMemAllocateClear(mDNSu32 len) { return(callocL(name, len)); }
+mDNSexport void *mDNSPlatformMemAllocateClear(mDNSu32 len) { return(callocL("mDNSPlatformMemAllocateClear", len)); }
 mDNSexport void  mDNSPlatformMemFree    (void *mem)        {          freeL("mDNSPlatformMemFree", mem); }
 #endif
 
@@ -1856,7 +2138,7 @@ mDNSexport mStatus mDNSPlatformTimeInit(void)
     return(mStatus_NoError);
 }
 
-mDNSexport mDNSs32  mDNSPlatformRawTime()
+mDNSexport mDNSs32 mDNSPlatformRawTime(void)
 {
     struct timespec tm;
     int ret = clock_gettime(CLOCK_MONOTONIC, &tm);
@@ -1869,12 +2151,33 @@ mDNSexport mDNSs32  mDNSPlatformRawTime()
     // This gives us a proper modular (cyclic) counter that has a resolution of roughly 1ms (actually 1/1024 second)
     // and correctly cycles every 2^22 seconds (4194304 seconds = approx 48 days).
 
-    return ((tm.tv_sec << 10) | (tm.tv_nsec * 2 / 1953125));
+    return (mDNSs32)(((tm.tv_sec << 10) | (tm.tv_nsec * 2 / 1953125)));
 }
 
 mDNSexport mDNSs32 mDNSPlatformUTC(void)
 {
     return time(NULL);
+}
+
+// This should return elapsed time in seconds since boot. Posix doesn't have an API for this, so we currently assume
+// that time() doesn't get adjusted, which isn't the case.
+mDNSexport mDNSs32 mDNSPlatformContinuousTimeSeconds(void)
+{
+#ifdef CLOCK_BOOTTIME
+    // CLOCK_BOOTTIME is a Linux-specific constant that indicates a monotonic time that includes time asleep
+    const int clockid = CLOCK_BOOTTIME;
+#else
+    // On MacOS, CLOCK_MONOTONIC is a monotonic time that includes time asleep. However, this may not be the case
+    // on other Posix systems, since the POSIX specification doesn't say one way or the other. E.g. on Linux
+    // time asleep is not accounted for, which is why we prefer CLOCK_BOOTTIME on Linux.
+    const int clockid = CLOCK_MONOTONIC;
+#endif
+    struct timespec tm;
+    int ret = clock_gettime(clockid, &tm);
+    assert(ret == 0); // This call will only fail if the number of seconds does not fit in an object of type time_t.
+
+    // We are only accurate to the second.
+    return (mDNSs32)tm.tv_sec;
 }
 
 mDNSexport void mDNSPlatformSendWakeupPacket(mDNSInterfaceID InterfaceID, char *EthAddr, char *IPAddr, int iteration)
@@ -1893,7 +2196,7 @@ mDNSexport mDNSBool mDNSPlatformValidRecordForInterface(const AuthRecord *rr, mD
     return 1;
 }
 
-mDNSexport mDNSBool mDNSPlatformValidQuestionForInterface(DNSQuestion *q, const NetworkInterfaceInfo *intf)
+mDNSexport mDNSBool mDNSPlatformValidQuestionForInterface(const DNSQuestion *const q, const NetworkInterfaceInfo *const intf)
 {
     (void) q;
     (void) intf;
@@ -1980,7 +2283,7 @@ mDNSexport void mDNSPlatformSetSocktOpt(void *sock, mDNSTransport_Type transType
     (void) q;
 }
 
-mDNSexport mDNSs32 mDNSPlatformGetPID()
+mDNSexport mDNSs32 mDNSPlatformGetPID(void)
 {
     return 0;
 }
@@ -1991,7 +2294,7 @@ mDNSlocal void mDNSPosixAddToFDSet(int *nfds, fd_set *readfds, int s)
     FD_SET(s, readfds);
 }
 
-mDNSexport void mDNSPosixGetFDSetForSelect(mDNS *m, int *nfds, fd_set *readfds, fd_set *writefds)
+mDNSlocal void mDNSPosixGetFDSetForSelect(mDNS *m, int *nfds, fd_set *readfds, fd_set *writefds)
 {
     int numFDs = *nfds;
     PosixEventSource *iSource;
@@ -2025,7 +2328,7 @@ mDNSexport void mDNSPosixGetFDSetForSelect(mDNS *m, int *nfds, fd_set *readfds, 
     *nfds = numFDs;
 }
 
-mDNSexport void mDNSPosixGetNextDNSEventTime(mDNS *m, struct timeval *timeout)
+mDNSexport void mDNSPosixGetFDSet(mDNS *m, int *nfds, fd_set *readfds, fd_set *writefds, struct timeval *timeout)
 {
     mDNSs32 ticks;
     struct timeval interval;
@@ -2043,11 +2346,7 @@ mDNSexport void mDNSPosixGetNextDNSEventTime(mDNS *m, struct timeval *timeout)
     if (timeout->tv_sec > interval.tv_sec ||
         (timeout->tv_sec == interval.tv_sec && timeout->tv_usec > interval.tv_usec))
         *timeout = interval;
-}
 
-mDNSexport void mDNSPosixGetFDSet(mDNS *m, int *nfds, fd_set *readfds, fd_set *writefds, struct timeval *timeout)
-{
-    mDNSPosixGetNextDNSEventTime(m, timeout);
     mDNSPosixGetFDSetForSelect(m, nfds, readfds, writefds);
 }
 
@@ -2062,13 +2361,13 @@ mDNSexport void mDNSPosixProcessFDSet(mDNS *const m, fd_set *readfds, fd_set *wr
     if (m->p->unicastSocket4 != -1 && FD_ISSET(m->p->unicastSocket4, readfds))
     {
         FD_CLR(m->p->unicastSocket4, readfds);
-        SocketDataReady(m, NULL, m->p->unicastSocket4);
+        SocketDataReady(m, NULL, m->p->unicastSocket4, NULL);
     }
 #if HAVE_IPV6
     if (m->p->unicastSocket6 != -1 && FD_ISSET(m->p->unicastSocket6, readfds))
     {
         FD_CLR(m->p->unicastSocket6, readfds);
-        SocketDataReady(m, NULL, m->p->unicastSocket6);
+        SocketDataReady(m, NULL, m->p->unicastSocket6, NULL);
     }
 #endif
 
@@ -2077,13 +2376,13 @@ mDNSexport void mDNSPosixProcessFDSet(mDNS *const m, fd_set *readfds, fd_set *wr
         if (info->multicastSocket4 != -1 && FD_ISSET(info->multicastSocket4, readfds))
         {
             FD_CLR(info->multicastSocket4, readfds);
-            SocketDataReady(m, info, info->multicastSocket4);
+            SocketDataReady(m, info, info->multicastSocket4, NULL);
         }
 #if HAVE_IPV6
         if (info->multicastSocket6 != -1 && FD_ISSET(info->multicastSocket6, readfds))
         {
             FD_CLR(info->multicastSocket6, readfds);
-            SocketDataReady(m, info, info->multicastSocket6);
+            SocketDataReady(m, info, info->multicastSocket6, NULL);
         }
 #endif
         info = (PosixNetworkInterface *)(info->coreIntf.next);
@@ -2202,7 +2501,7 @@ mDNSlocal mStatus stopReadOrWriteEvents(int fd, mDNSBool freeContext, mDNSBool r
                 if (removeContext || freeContext)
                     *epp = iSource->next;
                 if (freeContext)
-                    free(iSource);
+                    mdns_free(iSource);
             }
             return mStatus_NoError;
         }
@@ -2218,7 +2517,7 @@ mStatus mDNSPosixAddFDToEventLoop(int fd, mDNSPosixEventCallback callback, void 
 {
     PosixEventSource *newSource;
 
-    newSource = (PosixEventSource*) malloc(sizeof *newSource);
+    newSource = (PosixEventSource*) mdns_malloc(sizeof *newSource);
     if (NULL == newSource)
         return mStatus_NoMemoryErr;
     memset(newSource, 0, sizeof *newSource);
@@ -2286,7 +2585,8 @@ mStatus mDNSPosixRunEventLoopOnce(mDNS *m, const struct timeval *pTimeout,
     FD_ZERO(&writeFDs);
 
     // 2. Set up the timeout.
-    mDNSPosixGetNextDNSEventTime(m, &timeout);
+    // MainLoop has already called mDNS_Execute and udsserver_idle, so the timeout we
+    // were passed is already set up.
 
     // Include the sockets that are listening to the wire in our select() set
     mDNSPosixGetFDSetForSelect(m, &numFDs, &listenFDs, &writeFDs);

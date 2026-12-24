@@ -1,6 +1,6 @@
 /* towire.c
  *
- * Copyright (c) 2018-2019 Apple Computer, Inc. All rights reserved.
+ * Copyright (c) 2018-2021 Apple, Inc. All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -42,6 +42,8 @@
 #include <sys/time.h>
 #endif
 
+#define is_digit(X)     ((X) >= '0' && (X) <= '9')
+
 static int
 dns_parse_label(const char *cur, const char *NONNULL *NONNULL nextp, uint8_t *NONNULL lenp, uint8_t *NONNULL buf,
                 ssize_t max)
@@ -51,8 +53,26 @@ dns_parse_label(const char *cur, const char *NONNULL *NONNULL nextp, uint8_t *NO
     const char *s;
     uint8_t *t;
 
-    end = strchr(cur, '.');
-    if (end == NULL) {
+    end = cur;
+    while (*end != 0) {
+        if (end[0] == '.') {
+            // unescaped '.': end of the label
+            break;
+        } else if (end[0] == '\\') {
+            if (end[1] != '\0') {
+                // escape backslash
+                end += 2;
+            } else {
+                // single trailing backslash is invalid
+                return EINVAL;
+            }
+        } else {
+            // other character
+            end++;
+        }
+    }
+
+    if (*end == 0) {
         end = cur + strlen(cur);
         if (end == cur) {
             *lenp = 0;
@@ -71,9 +91,12 @@ dns_parse_label(const char *cur, const char *NONNULL *NONNULL nextp, uint8_t *NO
     tlen = 0;
     for (s = cur; s < end; s++) {
         if (*s == '\\') {
-            if (s + 4 <= end) {
+            if (s + 4 <= end && is_digit(s[1]) && is_digit(s[2]) && is_digit(s[3])) {
                 tlen++;
                 s += 3;
+            } else if (s + 2 <= end) {
+                tlen++;
+                s++;
             } else {
                 tlen++;
             }
@@ -100,22 +123,25 @@ dns_parse_label(const char *cur, const char *NONNULL *NONNULL nextp, uint8_t *NO
     t = buf;
     for (s = cur; s < end; s++) {
         if (*s == '\\') {
-            if (s + 4 <= end) {
+            if (s + 4 <= end && is_digit(s[1]) && is_digit(s[2]) && is_digit(s[3])) {
                 int v0 = s[1] - '0';
                 int v1 = s[2] - '0';
                 int v2 = s[3] - '0';
                 int val = v0 * 100 + v1 * 10 + v2;
                 if (val < 255) {
-                    *t++ = val;
+                    *t++ = (uint8_t)val;
                     s += 3;
                 } else {
                     return EINVAL;
                 }
+            } else if (s + 2 <= end) {
+                *t++ = (uint8_t)s[1];
+                s++;
             } else {
                 return EINVAL;
             }
         } else {
-            *t++ = *s;
+            *t++ = (uint8_t)*s;
         }
     }
     return 0;
@@ -144,7 +170,7 @@ dns_name_to_wire_(dns_name_pointer_t *NULLABLE r_pointer, dns_towire_state_t *NO
                 if (status == ENOBUFS) {
                     txn->truncated = true;
                 }
-                txn->error = status;
+                txn->error = (unsigned)status;
                 txn->line = line;
                 return;
             }
@@ -206,7 +232,7 @@ dns_pointer_to_wire_(dns_name_pointer_t *NULLABLE r_pointer, dns_towire_state_t 
                      dns_name_pointer_t *NONNULL pointer, int line)
 {
     if (!txn->error) {
-        uint16_t offset = pointer->name_start - pointer->message_start;
+        uint16_t offset = (uint16_t)(pointer->name_start - pointer->message_start);
         if (offset > DNS_MAX_POINTER) {
             txn->error = ETOOMANYREFS;
             txn->line = line;
@@ -280,6 +306,27 @@ dns_u32_to_wire_(dns_towire_state_t *NONNULL txn, uint32_t val, int line)
 }
 
 void
+dns_u64_to_wire_(dns_towire_state_t *NONNULL txn, uint64_t val, int line)
+{
+    if (!txn->error) {
+        if (txn->p + 8 >= txn->lim) {
+            txn->error = ENOBUFS;
+            txn->truncated = true;
+            txn->line = line;
+            return;
+        }
+        *txn->p++ = val >> 56;
+        *txn->p++ = (val >> 48) & 0xff;
+        *txn->p++ = (val >> 40) & 0xff;
+        *txn->p++ = (val >> 32) & 0xff;
+        *txn->p++ = (val >> 24) & 0xff;
+        *txn->p++ = (val >> 16) & 0xff;
+        *txn->p++ = (val >> 8) & 0xff;
+        *txn->p++ = val & 0xff;
+    }
+}
+
+void
 dns_ttl_to_wire_(dns_towire_state_t *NONNULL txn, int32_t val, int line)
 {
     if (!txn->error) {
@@ -318,8 +365,8 @@ dns_rdlength_end_(dns_towire_state_t *NONNULL txn, int line)
             return;
         }
         rdlength = txn->p - txn->p_rdlength - 2;
-        txn->p_rdlength[0] = rdlength >> 8;
-        txn->p_rdlength[1] = rdlength & 0xff;
+        txn->p_rdlength[0] = (uint8_t)(rdlength >> 8);
+        txn->p_rdlength[1] = (uint8_t)(rdlength & 0xff);
         txn->p_rdlength = NULL;
     }
 }
@@ -365,13 +412,25 @@ dns_rdata_aaaa_to_wire_(dns_towire_state_t *NONNULL txn, const char *NONNULL ip_
 #endif
 
 uint16_t
-dns_rdata_key_to_wire_(dns_towire_state_t *NONNULL txn, unsigned key_type, unsigned name_type,
-                       unsigned signatory, srp_key_t *key, int line)
+dns_key_tag_compute(ssize_t rdlen, uint8_t *rdata)
 {
-    ssize_t key_len = srp_pubkey_length(key), copied_len;
+    // Compute the key tag
+    uint32_t key_tag = 0;
+    for (int i = 0; i < rdlen; i++) {
+        key_tag += (i & 1) ? rdata[i] : (uint16_t)(rdata[i] << 8);
+    }
+    key_tag += (key_tag >> 16) & 0xFFFF;
+    uint16_t ret = (uint16_t)(key_tag & 0xFFFF);
+    INFO("rdlen = %zd  tag = %x", rdlen, ret);
+    return ret;
+}
+
+uint16_t
+dns_rdata_key_to_wire_(dns_towire_state_t *NONNULL txn, unsigned key_type, unsigned name_type,
+                       uint8_t signatory, srp_key_t *key, int line)
+{
+    size_t key_len = srp_pubkey_length(key), copied_len;
     uint8_t *rdata = txn->p;
-    uint32_t key_tag;
-    int i;
     ssize_t rdlen;
 
     if (!txn->error) {
@@ -386,7 +445,7 @@ dns_rdata_key_to_wire_(dns_towire_state_t *NONNULL txn, unsigned key_type, unsig
             txn->line = line;
             return 0;
         }
-        *txn->p++ = (key_type << 6) | name_type;
+        *txn->p++ = (uint8_t)((key_type << 6) | name_type);
         *txn->p++ = signatory;
         *txn->p++ = 3; // protocol type is always 3
         *txn->p++ = srp_key_algorithm(key);
@@ -400,20 +459,14 @@ dns_rdata_key_to_wire_(dns_towire_state_t *NONNULL txn, unsigned key_type, unsig
     }
     rdlen = txn->p - rdata;
 
-    // Compute the key tag
-    key_tag = 0;
-    for (i = 0; i < rdlen; i++) {
-        key_tag += (i & 1) ? rdata[i] : rdata[i] << 8;
-    }
-    key_tag += (key_tag >> 16) & 0xFFFF;
-    return (uint16_t)(key_tag & 0xFFFF);
+    return dns_key_tag_compute(rdlen, rdata);
 }
 
 void
 dns_rdata_txt_to_wire_(dns_towire_state_t *NONNULL txn, const char *NONNULL txt_record, int line)
 {
     if (!txn->error) {
-        ssize_t len = strlen(txt_record);
+        size_t len = strlen(txt_record);
         if (txn->p + len + 1 >= txn->lim) {
             txn->error = ENOBUFS;
             txn->truncated = true;
@@ -435,7 +488,7 @@ void
 dns_rdata_raw_data_to_wire_(dns_towire_state_t *NONNULL txn, const void *NONNULL raw_data, size_t length, int line)
 {
     if (!txn->error) {
-        if (txn->p + length >= txn->lim) {
+        if (txn->p + length > txn->lim) {
             txn->error = ENOBUFS;
             txn->truncated = true;
             txn->line = line;
@@ -447,7 +500,7 @@ dns_rdata_raw_data_to_wire_(dns_towire_state_t *NONNULL txn, const void *NONNULL
 }
 
 void
-dns_edns0_header_to_wire_(dns_towire_state_t *NONNULL txn, int mtu, int xrcode, int version, int DO, int line)
+dns_edns0_header_to_wire_(dns_towire_state_t *NONNULL txn, uint16_t mtu, uint8_t xrcode, uint8_t version, bool DO, int line)
 {
     if (!txn->error) {
         if (txn->p + 9 >= txn->lim) {
@@ -461,7 +514,7 @@ dns_edns0_header_to_wire_(dns_towire_state_t *NONNULL txn, int mtu, int xrcode, 
         dns_u16_to_wire(txn, mtu);
         *txn->p++ = xrcode;
         *txn->p++ = version;
-        *txn->p++ = DO << 7; // flags (usb)
+        *txn->p++ = DO ? 1 << 7 : 0; // flags (usb)
         *txn->p++ = 0;       // flags (lsb, mbz)
     }
 }
@@ -497,7 +550,7 @@ dns_edns0_option_end_(dns_towire_state_t *NONNULL txn, int line)
             return;
         }
         opt_length = txn->p - txn->p_opt - 2;
-        txn->p_opt[0] = opt_length >> 8;
+        txn->p_opt[0] = (uint8_t)(opt_length >> 8);
         txn->p_opt[1] = opt_length & 0xff;
         txn->p_opt = NULL;
     }
@@ -506,17 +559,14 @@ dns_edns0_option_end_(dns_towire_state_t *NONNULL txn, int line)
 void
 dns_sig0_signature_to_wire_(dns_towire_state_t *NONNULL txn, srp_key_t *key, uint16_t key_tag,
                             dns_name_pointer_t *NONNULL signer, const char *NONNULL signer_hostname,
-                            const char *NONNULL signer_domain, int line)
+                            const char *NONNULL signer_domain, uint32_t timenow, int line)
 {
-    ssize_t siglen = srp_signature_length(key);
+    size_t siglen = srp_signature_length(key);
     uint8_t *start, *p_signer, *p_signature, *rrstart = txn->p;
-#ifndef NO_CLOCK
-    struct timeval now;
-#endif
 
     // 1 name (root)
     // 2 type (SIG)
-    // 2 class (0)
+    // 2 class (255) ANY
     // 4 TTL (0)
     // 18 SIG RDATA up to signer name
     // 2 signer name (always a pointer)
@@ -527,7 +577,7 @@ dns_sig0_signature_to_wire_(dns_towire_state_t *NONNULL txn, srp_key_t *key, uin
     if (!txn->error) {
         dns_u8_to_wire(txn, 0);	// root label
         dns_u16_to_wire(txn, dns_rrtype_sig);
-        dns_u16_to_wire(txn, 0); // class
+        dns_u16_to_wire(txn, dns_qclass_any); // class
         dns_ttl_to_wire(txn, 0); // SIG RR TTL
         dns_rdlength_begin(txn);
         start = txn->p;
@@ -535,20 +585,14 @@ dns_sig0_signature_to_wire_(dns_towire_state_t *NONNULL txn, srp_key_t *key, uin
         dns_u8_to_wire(txn, srp_key_algorithm(key));
         dns_u8_to_wire(txn, 0); // labels field doesn't apply for transaction signature
         dns_ttl_to_wire(txn, 0); // original ttl doesn't apply
-#ifndef NO_CLOCK
-        gettimeofday(&now, NULL);
-        uint32_t sec = (uint32_t)now.tv_sec;
-        // In te extraordinarily unlikely event that time_t has rolled over
-        if (sec < 300) {
-#endif
+        // If timenow is <300, it's either just after the epoch, or the caller doesn't know what time it is.
+        if (timenow < 300) {
             dns_u32_to_wire(txn, 0); // Indicate that we have no clock: set expiry and inception times to zero
             dns_u32_to_wire(txn, 0);
-#ifndef NO_CLOCK
         } else {
-            dns_u32_to_wire(txn, sec + 300); // signature expiration time is five minutes from now
-            dns_u32_to_wire(txn, sec - 300); // signature inception time, five minutes in the past
+            dns_u32_to_wire(txn, timenow + 300); // signature expiration time is five minutes from now
+            dns_u32_to_wire(txn, timenow - 300); // signature inception time, five minutes in the past
         }
-#endif
         dns_u16_to_wire(txn, key_tag);
 
         p_signer = txn->p;
@@ -561,8 +605,8 @@ dns_sig0_signature_to_wire_(dns_towire_state_t *NONNULL txn, srp_key_t *key, uin
         p_signature = txn->p;
 
         // Sign the message, signature RRDATA (less signature) first.
-        if (!srp_sign(txn->p, siglen, (uint8_t *)txn->message, rrstart - (uint8_t *)txn->message,
-                      start, txn->p - start, key)) {
+        if (!srp_sign(txn->p, siglen, (uint8_t *)txn->message, (size_t)(rrstart - (uint8_t *)txn->message),
+                      start, (size_t)(txn->p - start), key)) {
             txn->error = true;
             txn->line = __LINE__;
         } else {
@@ -582,44 +626,6 @@ dns_sig0_signature_to_wire_(dns_towire_state_t *NONNULL txn, srp_key_t *key, uin
         }
     }
 }
-
-#ifdef MALLOC_DEBUG_LOGGING
-#undef malloc
-#undef calloc
-#undef strdup
-#undef free
-
-void *
-debug_malloc(size_t len, const char *file, int line)
-{
-    void *ret = malloc(len);
-    INFO("%p: malloc(%zu) at " PUB_S_SRP ":%d", ret, len, file, line);
-    return ret;
-}
-
-void *
-debug_calloc(size_t count, size_t len, const char *file, int line)
-{
-    void *ret = calloc(count, len);
-    INFO("%p: calloc(%zu, %zu) at " PUB_S_SRP ":%d", ret, count, len, file, line);
-    return ret;
-}
-
-char *
-debug_strdup(const char *s, const char *file, int line)
-{
-    char *ret = strdup(s);
-    INFO("%p: strdup(%p) at " PUB_S_SRP ":%d", ret, s, file, line);
-    return ret;
-}
-
-void
-debug_free(void *p, const char *file, int line)
-{
-    INFO("%p: free() at " PUB_S_SRP ":%d", p, file, line);
-    free(p);
-}
-#endif
 
 // Local Variables:
 // mode: C

@@ -1,11 +1,11 @@
 /*
- * Copyright (c) 2003-2019 Apple Inc. All rights reserved.
+ * Copyright (c) 2003-2025 Apple Inc. All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
  *
- *     http://www.apache.org/licenses/LICENSE-2.0
+ *     https://www.apache.org/licenses/LICENSE-2.0
  *
  * Unless required by applicable law or agreed to in writing, software
  * distributed under the License is distributed on an "AS IS" BASIS,
@@ -26,11 +26,15 @@
 #include "mDNSEmbeddedAPI.h"        // The interface we're building on top of
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include "DNSCommon.h"          // For mDNSPlatformInterfaceIndexfromInterfaceID().
+
+
+#include "mdns_strict.h"
+
 extern mDNS mDNSStorage;        // We need to pass the address of this storage to the lower-layer functions
 
-#if MDNS_BUILDINGSHAREDLIBRARY || MDNS_BUILDINGSTUBLIBRARY
-#pragma export on
-#endif
+// If a target complies this file, then it should be using the shim layer.
+#define MDNS_BUILDINGSHAREDLIBRARY 1
 
 //*************************************************************************************************************
 // General Utility Functions
@@ -137,7 +141,7 @@ static mDNSInterfaceID DNSServiceInterfaceIndexToID(mDNSu32 interfaceIndex, DNSS
 // We DO include it in the actual Extension, so that if a later client compiled to use this
 // is run against this Extension, it will get a reasonable error code instead of just
 // failing to launch (Strong Link) or calling an unresolved symbol and crashing (Weak Link)
-#if !MDNS_BUILDINGSTUBLIBRARY
+#if MDNS_BUILDINGSHAREDLIBRARY
 DNSServiceErrorType DNSServiceEnumerateDomains
 (
     DNSServiceRef                       *sdRef,
@@ -245,7 +249,7 @@ DNSServiceErrorType DNSServiceRegister
 )
 {
     mStatus err = mStatus_NoError;
-    const char *errormsg = "Unknown";
+    const char *errormsg;
     domainlabel n;
     domainname t, d, h, srv;
     mDNSIPPort port;
@@ -285,7 +289,7 @@ DNSServiceErrorType DNSServiceRegister
     err = mDNS_RegisterService(&mDNSStorage, &x->s,
                                &x->name, &t, &d, // Name, type, domain
                                &x->host, port, // Host and port
-							   mDNSNULL,
+                               mDNSNULL,
                                txtRecord, txtLen, // TXT data, length
                                SubTypes, NumSubTypes, // Subtypes
                                mDNSInterface_Any, // Interface ID
@@ -310,7 +314,7 @@ fail:
 // We DO include it in the actual Extension, so that if a later client compiled to use this
 // is run against this Extension, it will get a reasonable error code instead of just
 // failing to launch (Strong Link) or calling an unresolved symbol and crashing (Weak Link)
-#if !MDNS_BUILDINGSTUBLIBRARY
+#if MDNS_BUILDINGSHAREDLIBRARY
 DNSServiceErrorType DNSServiceAddRecord
 (
     DNSServiceRef sdRef,
@@ -416,7 +420,7 @@ DNSServiceErrorType DNSServiceBrowse
 )
 {
     mStatus err = mStatus_NoError;
-    const char *errormsg = "Unknown";
+    const char *errormsg;
     domainname t, d;
     mDNS_DirectOP_Browse *x;
     (void)flags;            // Unused
@@ -499,7 +503,7 @@ DNSServiceErrorType DNSServiceResolve
 )
 {
     mStatus err = mStatus_NoError;
-    const char *errormsg = "Unknown";
+    const char *errormsg;
     domainlabel n;
     domainname t, d, srv;
     mDNS_DirectOP_Resolve *x;
@@ -584,7 +588,7 @@ fail:
 // We DO include it in the actual Extension, so that if a later client compiled to use this
 // is run against this Extension, it will get a reasonable error code instead of just
 // failing to launch (Strong Link) or calling an unresolved symbol and crashing (Weak Link)
-#if !MDNS_BUILDINGSTUBLIBRARY
+#if MDNS_BUILDINGSHAREDLIBRARY
 DNSServiceErrorType DNSServiceCreateConnection(DNSServiceRef *sdRef)
 {
     (void)sdRef;    // Unused
@@ -639,8 +643,11 @@ mDNSlocal void DNSServiceQueryRecordResponse(mDNS *const m, DNSQuestion *questio
     char fullname[MAX_ESCAPED_DOMAIN_NAME];
     (void)m;    // Unused
     ConvertDomainNameToCString(answer->name, fullname);
-    x->callback((DNSServiceRef)x, AddRecord ? kDNSServiceFlagsAdd : (DNSServiceFlags)0, 0, kDNSServiceErr_NoError,
-                fullname, answer->rrtype, answer->rrclass, answer->rdlength, answer->rdata->u.data, answer->rroriginalttl, x->context);
+
+    DNSServiceFlags flags = AddRecord ? kDNSServiceFlagsAdd : (DNSServiceFlags)0;
+
+    x->callback((DNSServiceRef)x, flags, 0, kDNSServiceErr_NoError, fullname, answer->rrtype, answer->rrclass,
+                answer->rdlength, answer->rdata->u.data, answer->rroriginalttl, x->context);
 }
 
 DNSServiceErrorType DNSServiceQueryRecord
@@ -656,7 +663,7 @@ DNSServiceErrorType DNSServiceQueryRecord
 )
 {
     mStatus err = mStatus_NoError;
-    const char *errormsg = "Unknown";
+    const char *errormsg;
     mDNS_DirectOP_QueryRecord *x;
 
     // Allocate memory, and handle failure
@@ -704,12 +711,22 @@ fail:
 // DNSServiceGetAddrInfo
 //
 
-static void DNSServiceGetAddrInfoDispose(mDNS_DirectOP *op)
+static void DNSServiceGetAddrInfoForget(mDNS_DirectOP_GetAddrInfo **const op)
 {
-    mDNS_DirectOP_GetAddrInfo *x = (mDNS_DirectOP_GetAddrInfo*)op;
-    if (x->a.ThisQInterval >= 0) mDNS_StopQuery(&mDNSStorage, &x->a);
-    if (x->aaaa.ThisQInterval >= 0) mDNS_StopQuery(&mDNSStorage, &x->aaaa);
-    mDNSPlatformMemFree(x);
+    if (*op)
+    {
+        mDNS_DirectOP_GetAddrInfo *const x = *op;
+        if (x->a.ThisQInterval >= 0) mDNS_StopQuery(&mDNSStorage, &x->a);
+        if (x->aaaa.ThisQInterval >= 0) mDNS_StopQuery(&mDNSStorage, &x->aaaa);
+        mDNSPlatformMemFree(x);
+        *op = mDNSNULL;
+    }
+}
+
+static void DNSServiceGetAddrInfoDispose(mDNS_DirectOP *const op)
+{
+    mDNS_DirectOP_GetAddrInfo *tmp = (mDNS_DirectOP_GetAddrInfo *)op;
+    DNSServiceGetAddrInfoForget(&tmp);
 }
 
 mDNSlocal void DNSServiceGetAddrInfoResponse(mDNS *const m, DNSQuestion *question,
@@ -718,16 +735,14 @@ mDNSlocal void DNSServiceGetAddrInfoResponse(mDNS *const m, DNSQuestion *questio
     mDNS_DirectOP_GetAddrInfo *x = (mDNS_DirectOP_GetAddrInfo*)question->QuestionContext;
     char fullname[MAX_ESCAPED_DOMAIN_NAME];
 
-    struct sockaddr_storage sas;
-	struct sockaddr_in *sin = (struct sockaddr_in *)&sas;
-	struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)&sas;
+    struct sockaddr_storage sas; // NOLINT(misc-uninitialized-record-variable): Initialized below by mDNSPlatformMemZero.
+    struct sockaddr_in *sin = (struct sockaddr_in *)&sas;
+    struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)&sas;
     void *sa_ap = mDNSNULL;
     int sa_as = 0;
     mStatus err = mStatus_NoError;
 
-    (void)m;    // Unused
-
-	mDNSPlatformMemZero(&sas, sizeof sas);
+    mDNSPlatformMemZero(&sas, sizeof sas);
 
     ConvertDomainNameToCString(answer->name, fullname);
 
@@ -735,7 +750,11 @@ mDNSlocal void DNSServiceGetAddrInfoResponse(mDNS *const m, DNSQuestion *questio
     {
         err = mStatus_NoSuchRecord;
     }
-        
+
+    mDNS_Lock(m);
+    const mDNSu32 interfaceIndex = mDNSPlatformInterfaceIndexfromInterfaceID(m, answer->InterfaceID, mDNStrue);
+    mDNS_Unlock(m);
+
     // There are three checks here for bad data: class != IN, RRTYPE not in {A,AAAA} and wrong length.
     // None of these should be possible, because the cache code wouldn't cache malformed data and wouldn't
     // return records we didn't ask for, but it doesn't hurt to check.
@@ -749,7 +768,7 @@ mDNSlocal void DNSServiceGetAddrInfoResponse(mDNS *const m, DNSQuestion *questio
 #ifndef NOT_HAVE_SA_LEN
             sin->sin_len = sizeof *sin;
 #endif
-            x->callback((DNSServiceRef)x, 0, x->interfaceIndex, kDNSServiceErr_Invalid, fullname,
+            x->callback((DNSServiceRef)x, 0, interfaceIndex, kDNSServiceErr_Invalid, fullname,
                         (const struct sockaddr *)&sas, 0, x->context);
         }
         if (x->aaaa.ThisQInterval >= 0)
@@ -758,7 +777,7 @@ mDNSlocal void DNSServiceGetAddrInfoResponse(mDNS *const m, DNSQuestion *questio
 #ifndef NOT_HAVE_SA_LEN
             sin6->sin6_len = sizeof *sin6;
 #endif
-            x->callback((DNSServiceRef)x, 0, x->interfaceIndex, kDNSServiceErr_Invalid, fullname,
+            x->callback((DNSServiceRef)x, 0, interfaceIndex, kDNSServiceErr_Invalid, fullname,
                         (const struct sockaddr *)&sas, 0, x->context);
         }
         return;
@@ -786,7 +805,7 @@ mDNSlocal void DNSServiceGetAddrInfoResponse(mDNS *const m, DNSQuestion *questio
         LogMsg("DNSServiceGetAddrInfoResponse: response of type %d received, which is bogus", answer->rrtype);
         goto totally_invalid;
     }
-    
+
     if (err == kDNSServiceErr_NoError && sa_ap != mDNSNULL)
     {
         if (err == mStatus_NoError)
@@ -804,8 +823,8 @@ mDNSlocal void DNSServiceGetAddrInfoResponse(mDNS *const m, DNSQuestion *questio
         }
     }
 
-    x->callback((DNSServiceRef)x, addRecord ? kDNSServiceFlagsAdd : (DNSServiceFlags)0, x->interfaceIndex, err,
-                fullname, (const struct sockaddr *)&sas, answer->rroriginalttl, x->context);
+    x->callback((DNSServiceRef)x, addRecord ? kDNSServiceFlagsAdd : (DNSServiceFlags)0, interfaceIndex, err, fullname,
+                (const struct sockaddr *)&sas, answer->rroriginalttl, x->context);
 }
 
 DNSServiceErrorType DNSSD_API DNSServiceGetAddrInfo(
@@ -817,7 +836,7 @@ DNSServiceErrorType DNSSD_API DNSServiceGetAddrInfo(
     DNSServiceGetAddrInfoReply inCallback,
     void                      *inContext )
 {
-    const char                *errormsg = "Unknown";
+    const char                *errormsg;
     DNSServiceErrorType        err;
     mDNS_DirectOP_GetAddrInfo *x;
 
@@ -832,19 +851,19 @@ DNSServiceErrorType DNSSD_API DNSServiceGetAddrInfo(
     x->interfaceIndex = inInterfaceIndex;
 
     // Validate and default the protocols.
-    if ((inProtocol & ~(kDNSServiceProtocol_IPv4 | kDNSServiceProtocol_IPv6)) != 0)
+    if ((inProtocol & (uint32_t)(~(kDNSServiceProtocol_IPv4 | kDNSServiceProtocol_IPv6))) != 0)
     {
         err = mStatus_BadParamErr;
         errormsg = "Unsupported protocol";
         goto fail;
     }
-    // In theory this API checks to see if we have a routable IPv6 address, but 
+    // In theory this API checks to see if we have a routable IPv6 address, but
     if ((inProtocol & (kDNSServiceProtocol_IPv4 | kDNSServiceProtocol_IPv6)) == 0)
     {
         inProtocol = kDNSServiceProtocol_IPv4 | kDNSServiceProtocol_IPv6;
         inFlags |= kDNSServiceFlagsSuppressUnusable;
     }
-    
+
     x->a.ThisQInterval        = -1;      // So we know whether to cancel this question
     x->a.InterfaceID          = DNSServiceInterfaceIndexToID(inInterfaceIndex, &inFlags);
     x->a.flags                = inFlags;
@@ -865,8 +884,8 @@ DNSServiceErrorType DNSSD_API DNSServiceGetAddrInfo(
     x->a.QuestionCallback     = DNSServiceGetAddrInfoResponse;
     x->a.QuestionContext      = x;
 
-	x->aaaa = x->a;
-	x->aaaa.qtype = kDNSType_AAAA;
+    x->aaaa = x->a;
+    x->aaaa.qtype = kDNSType_AAAA;
 
     if (inProtocol & kDNSServiceProtocol_IPv4)
     {
@@ -884,6 +903,7 @@ DNSServiceErrorType DNSSD_API DNSServiceGetAddrInfo(
 
 fail:
     LogMsg("DNSServiceGetAddrInfo(\"%s\", %d) failed: %s (%ld)", inHostName, inProtocol, errormsg, err);
+    DNSServiceGetAddrInfoForget(&x);
     return(err);
 }
 
@@ -894,7 +914,7 @@ fail:
 // We DO include it in the actual Extension, so that if a later client compiled to use this
 // is run against this Extension, it will get a reasonable error code instead of just
 // failing to launch (Strong Link) or calling an unresolved symbol and crashing (Weak Link)
-#if !MDNS_BUILDINGSTUBLIBRARY
+#if MDNS_BUILDINGSHAREDLIBRARY
 DNSServiceErrorType DNSSD_API DNSServiceReconfirmRecord
 (
     DNSServiceFlags flags,
@@ -916,7 +936,7 @@ DNSServiceErrorType DNSSD_API DNSServiceReconfirmRecord
     return(kDNSServiceErr_Unsupported);
 }
 
-#endif // !MDNS_BUILDINGSTUBLIBRARY
+#endif // MDNS_BUILDINGSHAREDLIBRARY
 
 // Local Variables:
 // mode: C

@@ -1,12 +1,12 @@
 /* -*- Mode: C; tab-width: 4; c-file-style: "bsd"; c-basic-offset: 4; fill-column: 108; indent-tabs-mode: nil; -*-
  *
- * Copyright (c) 2002-2020 Apple Inc. All rights reserved.
+ * Copyright (c) 2002-2026 Apple Inc. All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
  *
- *     http://www.apache.org/licenses/LICENSE-2.0
+ *     https://www.apache.org/licenses/LICENSE-2.0
  *
  * Unless required by applicable law or agreed to in writing, software
  * distributed under the License is distributed on an "AS IS" BASIS,
@@ -19,9 +19,15 @@
 // Set mDNS_InstantiateInlines to tell mDNSEmbeddedAPI.h to instantiate inline functions, if necessary
 #define mDNS_InstantiateInlines 1
 #include "DNSCommon.h"
-#if MDNSRESPONDER_SUPPORTS(APPLE, DNSSECv2)
-#include "dnssec_v2.h"
-#endif // MDNSRESPONDER_SUPPORTS(APPLE, DNSSECv2)
+#include "DebugServices.h"
+
+#if MDNSRESPONDER_SUPPORTS(COMMON, LOCAL_DNS_RESOLVER_DISCOVERY)
+#include "discover_resolver.h"
+#endif
+
+
+
+
 
 // Disable certain benign warnings with Microsoft compilers
 #if (defined(_MSC_VER))
@@ -35,9 +41,9 @@
 #endif
 
 // ***************************************************************************
-#if COMPILER_LIKES_PRAGMA_MARK
-#pragma mark - Program Constants
-#endif
+// MARK: - Program Constants
+
+#include "mdns_strict.h"
 
 mDNSexport const mDNSInterfaceID mDNSInterface_Any       = 0;
 mDNSexport const mDNSInterfaceID mDNSInterfaceMark       = (mDNSInterfaceID)-1;
@@ -115,10 +121,19 @@ mDNSexport const mDNSOpaque128 zeroOpaque128    = { { 0 } };
 extern mDNS mDNSStorage;
 
 // ***************************************************************************
-#if COMPILER_LIKES_PRAGMA_MARK
-#pragma mark -
-#pragma mark - General Utility Functions
-#endif
+// MARK: - General Utility Functions
+
+mDNSexport void CacheRecordSetResponseFlags(CacheRecord *const cr, const mDNSOpaque16 responseFlags)
+{
+    cr->responseFlags = responseFlags;
+    cr->resrec.rcode  = cr->responseFlags.b[1] & kDNSFlag1_RC_Mask;
+}
+
+mDNSexport void mDNSCoreResetRecord(mDNS *const m)
+{
+    m->rec.r.resrec.RecordType = 0; // Clear RecordType to show we're not still using it
+    CacheRecordSetResponseFlags(&m->rec.r, zeroID);
+}
 
 // return true for RFC1918 private addresses
 mDNSexport mDNSBool mDNSv4AddrIsRFC1918(const mDNSv4Addr * const addr)
@@ -162,6 +177,46 @@ mDNSexport mDNSBool mDNSAddrIPv4FromMappedIPv6(mDNSv6Addr *in, mDNSv4Addr* out)
 
     out->NotAnInteger = in->l[3];
     return mDNStrue;
+}
+
+NetworkInterfaceInfo *FirstInterfaceForID(mDNS *const m, const mDNSInterfaceID InterfaceID)
+{
+    NetworkInterfaceInfo *intf = m->HostInterfaces;
+    while (intf && intf->InterfaceID != InterfaceID) intf = intf->next;
+    return(intf);
+}
+
+NetworkInterfaceInfo *FirstIPv4LLInterfaceForID(mDNS *const m, const mDNSInterfaceID InterfaceID)
+{
+    NetworkInterfaceInfo *intf;
+
+    if (!InterfaceID)
+        return mDNSNULL;
+
+    // Note: We don't check for InterfaceActive, as the active interface could be IPv6 and
+    // we still want to find the first IPv4 Link-Local interface
+    for (intf = m->HostInterfaces; intf; intf = intf->next)
+    {
+        if (intf->InterfaceID == InterfaceID &&
+            intf->ip.type == mDNSAddrType_IPv4 && mDNSv4AddressIsLinkLocal(&intf->ip.ip.v4))
+        {
+            debugf("FirstIPv4LLInterfaceForID: found LL interface with address %.4a", &intf->ip.ip.v4);
+            return intf;
+        }
+    }
+    return (mDNSNULL);
+}
+
+mDNSexport char *InterfaceNameForID(mDNS *const m, const mDNSInterfaceID InterfaceID)
+{
+    NetworkInterfaceInfo *intf = FirstInterfaceForID(m, InterfaceID);
+    return(intf ? intf->ifname : mDNSNULL);
+}
+
+mDNSexport const char *InterfaceNameForIDOrEmptyString(const mDNSInterfaceID InterfaceID)
+{
+    const char *const ifName = InterfaceNameForID(&mDNSStorage, InterfaceID);
+    return (ifName ? ifName : "");
 }
 
 mDNSexport NetworkInterfaceInfo *GetFirstActiveInterface(NetworkInterfaceInfo *intf)
@@ -213,6 +268,7 @@ mDNSexport char *DNSTypeName(mDNSu16 rrtype)
     case kDNSType_DS: return("DS");
     case kDNSType_SVCB: return("SVCB");
     case kDNSType_HTTPS: return("HTTPS");
+    case kDNSType_TSR: return("TSR");
     case kDNSQType_ANY: return("ANY");
     default:            {
         static char buffer[16];
@@ -291,12 +347,136 @@ mDNSlocal void PrintTypeBitmap(const mDNSu8 *bmap, int bitmaplen, char *const bu
     }
 }
 
+#define TXT_RECORD_SEPARATOR '|'
+
+mDNSlocal mDNSu8 mDNSLengthOfFirstUTF8Character(const mDNSu8 *bytes, mDNSu32 len);
+
+mDNSlocal const mDNSu8 *mDNSLocateFirstByteToEscape(const mDNSu8 *const bytes, const mDNSu32 bytesLen)
+{
+    for (const mDNSu8 *ptr = bytes, *const end = bytes + bytesLen; ptr < end;)
+    {
+        const mDNSu8 utf8CharacterLen = mDNSLengthOfFirstUTF8Character(ptr, (mDNSu32)(end - ptr));
+        if (utf8CharacterLen == 0)
+        {
+            return ptr;
+        }
+        else if (utf8CharacterLen == 1)
+        {
+            const char ch = *ptr;
+            if ((ch == '\\') || (ch == TXT_RECORD_SEPARATOR) || !mDNSIsPrintASCII(ch))
+            {
+                return ptr;
+            }
+        }
+        ptr += utf8CharacterLen;
+    }
+    return mDNSNULL;
+}
+
+mDNSlocal mDNSu32 putTXTRRCharacterString(char *const buffer, const mDNSu32 bufferLen, const mDNSu8 *const bytes,
+    const mDNSu32 bytesLen, const mDNSBool addSeparator, mDNSBool *const outTruncated)
+{
+    mDNSBool truncated = mDNSfalse;
+    mDNSu32 nWrites = 0;
+
+    if (addSeparator)
+    {
+        require_action_quiet(bufferLen > 1, exit, truncated = mDNStrue);
+        nWrites = mDNS_snprintf(buffer, bufferLen, "%c", TXT_RECORD_SEPARATOR);
+    }
+
+    for (const mDNSu8 *ptr = bytes, *const end = bytes + bytesLen; ptr < end;)
+    {
+        const mDNSu32 remainingLen = (mDNSu32)(end - ptr);
+        const mDNSu8 *const firstByteToEscape = mDNSLocateFirstByteToEscape(ptr, remainingLen);
+
+        // [ptr ... firstByteToEscape ... end]
+        // The bytes between [ptr, firstByteToEscape) are directly-printable.
+        const mDNSu32 normalBytesLenToPrint = (firstByteToEscape ? ((mDNSu32)(firstByteToEscape - ptr)) : remainingLen);
+        // Print UTF-8 characters in [ptr, firstByteToEscape).
+        if (normalBytesLenToPrint > 0)
+        {
+            const mDNSu32 currentNWrites = mDNS_snprintf(buffer + nWrites, bufferLen - nWrites, "%.*s",
+                normalBytesLenToPrint, ptr);
+            nWrites += currentNWrites;
+            require_action_quiet(currentNWrites == normalBytesLenToPrint, exit, truncated = mDNStrue);
+        }
+
+        if (firstByteToEscape)
+        {
+            // Print the *firstByteToEscape if it exists.
+            const mDNSu8 byteToEscape = *firstByteToEscape;
+
+            if ((byteToEscape == '\\') || (byteToEscape == TXT_RECORD_SEPARATOR))
+            {
+                // One escape character `\\`, one character being escaped, one `\0`.
+                require_action_quiet((bufferLen - nWrites) >= 3, exit, truncated = mDNStrue);
+                nWrites += mDNS_snprintf(buffer + nWrites, bufferLen - nWrites, "\\%c", byteToEscape);
+            }
+            else
+            {
+                // Two-byte hex prefix `\\x`, Two-byte hex value "HH" , one '\0'.
+                require_action_quiet((bufferLen - nWrites) >= 5, exit, truncated = mDNStrue);
+                nWrites += mDNS_snprintf(buffer + nWrites, bufferLen - nWrites, "\\x%02X", byteToEscape);
+            }
+            ptr = firstByteToEscape + 1;
+        }
+        else
+        {
+            // firstByteToEscape is NULL means that the remaining characters are printable.
+            ptr += remainingLen;
+        }
+    }
+
+exit:
+    if (outTruncated)
+    {
+        *outTruncated = truncated;
+    }
+    return nWrites;
+}
+
+mDNSlocal char *GetTXTRRDisplayString(const mDNSu8 *const rdata, const mDNSu32 rdLen, char *const buffer,
+    const mDNSu32 bufferLen)
+{
+    mDNSu32 currentLen = 0;
+#define RESERVED_BUFFER_LENGTH 5 // " <C>", " <T>" or " <M>" plus '\0'
+    require_quiet(bufferLen >= RESERVED_BUFFER_LENGTH, exit);
+
+    mDNSu32 adjustedBufferLen = bufferLen - RESERVED_BUFFER_LENGTH;
+
+    mDNSu32 characterStringLen;
+    mDNSBool malformed = mDNSfalse;
+    mDNSBool truncated = mDNSfalse;
+    mDNSBool addSeparator = mDNSfalse;
+    for (const mDNSu8 *src = rdata, *const end = rdata + rdLen; src < end && !truncated; src += characterStringLen)
+    {
+        characterStringLen = *src++;
+
+        if (((mDNSu32)(end - src)) < characterStringLen)
+        {
+            malformed = mDNStrue;
+            break;
+        }
+
+        currentLen += putTXTRRCharacterString((buffer + currentLen), (adjustedBufferLen - currentLen), src,
+            characterStringLen, addSeparator, &truncated);
+        addSeparator = mDNStrue;
+    }
+
+    const char statusCode = (malformed ? 'M' : (truncated ? 'T' : 'C'));
+    currentLen += mDNS_snprintf((buffer + currentLen), (bufferLen - currentLen), " <%c>", statusCode);
+
+exit:
+    return buffer + currentLen;
+}
+
 // Note slight bug: this code uses the rdlength from the ResourceRecord object, to display
 // the rdata from the RDataBody object. Sometimes this could be the wrong length -- but as
 // long as this routine is only used for debugging messages, it probably isn't a big problem.
 mDNSexport char *GetRRDisplayString_rdb(const ResourceRecord *const rr, const RDataBody *const rd1, char *const buffer)
 {
-    const RDataBody2 *const rd = (RDataBody2 *)rd1;
+    const RDataBody2 *const rd = (const RDataBody2 *)rd1;
     #define RemSpc (MaxMsg-1-length)
     char *ptr = buffer;
     mDNSu32 length = mDNS_snprintf(buffer, MaxMsg-1, "%4d %##s %s ", rr->rdlength, rr->name->c, DNSTypeName(rr->rrtype));
@@ -317,33 +497,14 @@ mDNSexport char *GetRRDisplayString_rdb(const ResourceRecord *const rr, const RD
         break;
 
     case kDNSType_HINFO:    // Display this the same as TXT (show all constituent strings)
-    case kDNSType_TXT:  {
-        const mDNSu8 *t = rd->txt.c;
-        const mDNSu8 *const rdLimit = rd->data + rr->rdlength;
-        const char *separator = "";
-
-        while (t < rdLimit)
-        {
-            mDNSu32 characterStrLength = *t;
-            if (characterStrLength + 1 > (mDNSu32)(rdLimit - t)) // Character string goes out of boundary.
-            {
-                const mDNSu8 *const remainderStart = t + 1;
-                const mDNSu32 remainderLength = (mDNSu32)(rdLimit - remainderStart);
-                length += mDNS_snprintf(buffer + length, RemSpc, "%s%.*s<<OUT OF BOUNDARY CHARACTER STRING>>", separator,
-                    remainderLength, remainderStart);
-                (void)length; // Acknowledge "dead store" analyzer warning.
-                break;
-            }
-            length += mDNS_snprintf(buffer+length, RemSpc, "%s%.*s", separator, characterStrLength, t + 1);
-            separator = "¦";
-            t += 1 + characterStrLength;
-        }
-    }
+    case kDNSType_TXT:
+        GetTXTRRDisplayString(rd->txt.c, rr->rdlength, buffer + length, RemSpc);
         break;
 
     case kDNSType_AAAA: mDNS_snprintf(buffer+length, RemSpc, "%.16a", &rd->ipv6);       break;
     case kDNSType_SRV:  mDNS_snprintf(buffer+length, RemSpc, "%u %u %u %##s",
                                       rd->srv.priority, rd->srv.weight, mDNSVal16(rd->srv.port), rd->srv.target.c); break;
+    case kDNSType_TSR:  mDNS_snprintf(buffer+length, RemSpc, "%d", rd1->tsr_value);       break;
 
     case kDNSType_OPT:  {
         const rdataOPT *opt;
@@ -381,6 +542,12 @@ mDNSexport char *GetRRDisplayString_rdb(const ResourceRecord *const rr, const RD
                 length += mDNS_snprintf(buffer+length, RemSpc, " Platform %d",    opt->u.tracer.platf);
                 length += mDNS_snprintf(buffer+length, RemSpc, " mDNSVers %d",    opt->u.tracer.mDNSv);
                 break;
+            case kDNSOpt_TSR:
+                length += mDNS_snprintf(buffer+length, RemSpc, " TSR");
+                length += mDNS_snprintf(buffer+length, RemSpc, " Tm %d", opt->u.tsr.timeStamp);
+                length += mDNS_snprintf(buffer+length, RemSpc, " Hk %x", opt->u.tsr.hostkeyHash);
+                length += mDNS_snprintf(buffer+length, RemSpc, " Ix %u", opt->u.tsr.recIndex);
+                break;
             default:
                 length += mDNS_snprintf(buffer+length, RemSpc, " Unknown %d",  opt->opt);
                 break;
@@ -389,13 +556,14 @@ mDNSexport char *GetRRDisplayString_rdb(const ResourceRecord *const rr, const RD
     }
     break;
 
+
     case kDNSType_NSEC: {
-        domainname *next = (domainname *)rd->data;
+        const domainname *next = (const domainname *)rd->data;
         int len, bitmaplen;
-        mDNSu8 *bmap;
+        const mDNSu8 *bmap;
         len = DomainNameLength(next);
         bitmaplen = rr->rdlength - len;
-        bmap = (mDNSu8 *)((mDNSu8 *)next + len);
+        bmap = (const mDNSu8 *)((const mDNSu8 *)next + len);
 
         if (UNICAST_NSEC(rr))
             length += mDNS_snprintf(buffer+length, RemSpc, "%##s ", next->c);
@@ -403,6 +571,7 @@ mDNSexport char *GetRRDisplayString_rdb(const ResourceRecord *const rr, const RD
 
     }
     break;
+
 
     default:            mDNS_snprintf(buffer+length, RemSpc, "RDLen %d: %.*s", rr->rdlength, rr->rdlength, rd->data);
         // Really should scan buffer to check if text is valid UTF-8 and only replace with dots if not
@@ -412,6 +581,7 @@ mDNSexport char *GetRRDisplayString_rdb(const ResourceRecord *const rr, const RD
 
     return(buffer);
 }
+
 
 // See comments in mDNSEmbeddedAPI.h
 #if _PLATFORM_HAS_STRONG_PRNG_
@@ -453,6 +623,72 @@ mDNSexport mDNSu32 mDNSRandom(mDNSu32 max)      // Returns pseudo-random result 
     return ret;
 }
 
+// See <https://datatracker.ietf.org/doc/html/draft-eastlake-fnv-19#section-5>
+#define MDNSRESPONDER_FNV_32_BIT_OFFSET_BASIS   ((mDNSu32)0x811C9DC5)
+#define MDNSRESPONDER_FNV_32_BIT_PRIME          ((mDNSu32)0x01000193)
+
+mDNSexport mDNSu32 mDNS_NonCryptoHashUpdateBytes(const mDNSNonCryptoHash algorithm, const mDNSu32 previousHash,
+    const mDNSu8 *const bytes, const mDNSu32 len)
+{
+    mDNSu32 hash = previousHash;
+
+    switch (algorithm) {
+        case mDNSNonCryptoHash_FNV1a:
+        {
+            for (mDNSu32 i = 0; i < len; i++)
+            {
+                hash ^= bytes[i];
+                hash *= MDNSRESPONDER_FNV_32_BIT_PRIME;
+            }
+        }
+            break;
+        case mDNSNonCryptoHash_SDBM: // See <http://www.cse.yorku.ca/~oz/hash.html>
+        {
+            for (mDNSu32 i = 0; i < len; i++)
+            {
+                // hash(i) = hash(i - 1) * 65599 + byte
+                hash = bytes[i] + (hash << 6) + (hash << 16) - hash;
+            }
+        }
+            break;
+        MDNS_COVERED_SWITCH_DEFAULT:
+            break;
+    }
+
+    return hash;
+}
+
+mDNSexport mDNSu32 mDNS_NonCryptoHash(const mDNSNonCryptoHash algorithm, const mDNSu8 *const bytes, const mDNSu32 len)
+{
+    switch (algorithm) {
+        case mDNSNonCryptoHash_FNV1a:
+            return mDNS_NonCryptoHashUpdateBytes(mDNSNonCryptoHash_FNV1a, MDNSRESPONDER_FNV_32_BIT_OFFSET_BASIS, bytes,
+                len);
+        case mDNSNonCryptoHash_SDBM:
+            return mDNS_NonCryptoHashUpdateBytes(mDNSNonCryptoHash_SDBM, 0, bytes, len);
+        MDNS_COVERED_SWITCH_DEFAULT:
+            return 0;
+    }
+}
+
+mDNSexport mDNSu32 mDNS_DomainNameFNV1aHash(const domainname *const name)
+{
+    mDNSu32 hash = MDNSRESPONDER_FNV_32_BIT_OFFSET_BASIS;
+    const mDNSu32 len = DomainNameLength(name);
+    const mDNSu8 *const data = name->c;
+    for (mDNSu32 i = 0; i < len; ++i)
+    {
+        hash ^= mDNSASCIITolower(data[i]);
+        hash *= MDNSRESPONDER_FNV_32_BIT_PRIME;
+    }
+    return hash;
+}
+
+mDNSexport mDNSs32 mDNSGetTimeOfDay(struct timeval *const tv, struct timezone *const tz)
+{
+    return gettimeofday(tv, tz);
+}
+
 mDNSexport mDNSBool mDNSSameAddress(const mDNSAddr *ip1, const mDNSAddr *ip2)
 {
     if (ip1->type == ip2->type)
@@ -462,6 +698,8 @@ mDNSexport mDNSBool mDNSSameAddress(const mDNSAddr *ip1, const mDNSAddr *ip2)
         case mDNSAddrType_None: return(mDNStrue);      // Empty addresses have no data and are therefore always equal
         case mDNSAddrType_IPv4: return (mDNSBool)(mDNSSameIPv4Address(ip1->ip.v4, ip2->ip.v4));
         case mDNSAddrType_IPv6: return (mDNSBool)(mDNSSameIPv6Address(ip1->ip.v6, ip2->ip.v6));
+        default:
+            break;
         }
     }
     return(mDNSfalse);
@@ -477,13 +715,200 @@ mDNSexport mDNSBool mDNSAddrIsDNSMulticast(const mDNSAddr *ip)
     }
 }
 
-// ***************************************************************************
-#if COMPILER_LIKES_PRAGMA_MARK
-#pragma mark -
-#pragma mark - Domain Name Utility Functions
-#endif
+mDNSlocal mDNSBool mDNSByteInRange(const mDNSu8 byte, const mDNSu8 min, const mDNSu8 max)
+{
+    return ((byte >= min) && (byte <= max));
+}
 
-#if !APPLE_OSX_mDNSResponder
+mDNSlocal mDNSBool mDNSisUTF8Tail(const mDNSu8 byte)
+{
+    // 0x80-0xBF is a common byte range for various well-formed UTF-8 byte sequences.
+    return mDNSByteInRange(byte, 0x80, 0xBF);
+}
+
+mDNSlocal mDNSBool mDNSBytesStartWithWellFormedUTF8OneByteSequence(const mDNSu8 *const bytes, const mDNSu32 len)
+{
+    // From Table 3-7. Well-Formed UTF-8 Byte Sequences of <https://www.unicode.org/versions/Unicode15.0.0/ch03.pdf>:
+    //
+    //     Code Points    | First Byte
+    //     ---------------+------------
+    //     U+0000..U+007F | 00..7F
+
+    return ((len >= 1) && mDNSByteInRange(bytes[0], 0x00, 0x7F));
+}
+
+mDNSlocal mDNSBool mDNSBytesStartWithWellFormedUTF8TwoByteSequence(const mDNSu8 *const bytes, const mDNSu32 len)
+{
+    // From Table 3-7. Well-Formed UTF-8 Byte Sequences of <https://www.unicode.org/versions/Unicode15.0.0/ch03.pdf>:
+    //
+    //     Code Points    | First Byte | Second Byte
+    //     ---------------+------------+-------------
+    //     U+0080..U+07FF | C2..DF     | 80..BF
+
+    return ((len >= 2) && mDNSByteInRange(bytes[0], 0xC2, 0xDF) && mDNSisUTF8Tail(bytes[1]));
+}
+
+mDNSlocal mDNSBool mDNSBytesStartWithWellFormedUTF8ThreeByteSequence(const mDNSu8 *const bytes, const mDNSu32 len)
+{
+    // From Table 3-7. Well-Formed UTF-8 Byte Sequences of <https://www.unicode.org/versions/Unicode15.0.0/ch03.pdf>:
+    //
+    //     Code Points    | First Byte | Second Byte | Third Byte
+    //     ---------------+------------+-------------+------------
+    //     U+0800..U+0FFF | E0         | A0..BF      | 80..BF
+    //     U+1000..U+CFFF | E1..EC     | 80..BF      | 80..BF
+    //     U+D000..U+D7FF | ED         | 80..9F      | 80..BF
+    //     U+E000..U+FFFF | EE..EF     | 80..BF      | 80..BF
+
+    if ((len >= 3) && mDNSisUTF8Tail(bytes[2]))
+    {
+        if (bytes[0] == 0xE0)
+        {
+            if (mDNSByteInRange(bytes[1], 0xA0, 0xBF))
+            {
+                return mDNStrue;
+            }
+        }
+        else if (mDNSByteInRange(bytes[0], 0xE1, 0xEC) || mDNSByteInRange(bytes[0], 0xEE, 0xEF))
+        {
+            if (mDNSisUTF8Tail(bytes[1]))
+            {
+                return mDNStrue;
+            }
+        }
+        else if (bytes[0] == 0xED)
+        {
+            if (mDNSByteInRange(bytes[1], 0x80, 0x9F))
+            {
+                return mDNStrue;
+            }
+        }
+    }
+    return mDNSfalse;
+}
+
+mDNSlocal mDNSBool mDNSBytesStartWithWellFormedUTF8FourByteSequence(const mDNSu8 *const bytes, const mDNSu32 len)
+{
+    // From Table 3-7. Well-Formed UTF-8 Byte Sequences of <https://www.unicode.org/versions/Unicode15.0.0/ch03.pdf>:
+    //
+    //     Code Points        | First Byte | Second Byte | Third Byte | Fourth Byte
+    //     -------------------+------------+-------------+------------+-------------
+    //     U+10000..U+3FFFF   | F0         | 90..BF      | 80..BF     | 80..BF
+    //     U+40000..U+FFFFF   | F1..F3     | 80..BF      | 80..BF     | 80..BF
+    //     U+100000..U+10FFFF | F4         | 80..8F      | 80..BF     | 80..BF
+
+    if ((len >= 4) && mDNSisUTF8Tail(bytes[2]) && mDNSisUTF8Tail(bytes[3]))
+    {
+        if (bytes[0] == 0xF0)
+        {
+            if (mDNSByteInRange(bytes[1], 0x90, 0xBF))
+            {
+                return mDNStrue;
+            }
+        }
+        else if (mDNSByteInRange(bytes[0], 0xF1, 0xF3))
+        {
+            if (mDNSisUTF8Tail(bytes[1]))
+            {
+                return mDNStrue;
+            }
+        }
+        else if (bytes[0] == 0xF4)
+        {
+            if (mDNSByteInRange(bytes[1], 0x80, 0x8F))
+            {
+                return mDNStrue;
+            }
+        }
+    }
+    return mDNSfalse;
+}
+
+mDNSlocal mDNSu8 mDNSLengthOfFirstUTF8Character(const mDNSu8 *const bytes, const mDNSu32 len)
+{
+    if (mDNSBytesStartWithWellFormedUTF8OneByteSequence(bytes, len))
+    {
+        return 1;
+    }
+    else if (mDNSBytesStartWithWellFormedUTF8TwoByteSequence(bytes, len))
+    {
+        return 2;
+    }
+    else if (mDNSBytesStartWithWellFormedUTF8ThreeByteSequence(bytes, len))
+    {
+        return 3;
+    }
+    else if (mDNSBytesStartWithWellFormedUTF8FourByteSequence(bytes, len))
+    {
+        return 4;
+    }
+    else
+    {
+        return 0;
+    }
+}
+
+mDNSlocal const mDNSu8 *mDNSLocateFirstMalformedUTF8Byte(const mDNSu8 *const bytes, const mDNSu32 byteLen)
+{
+    for (const mDNSu8 *ptr = bytes, *const end = bytes + byteLen; ptr < end;)
+    {
+        const mDNSu32 utf8CharacterLen = mDNSLengthOfFirstUTF8Character(ptr, (mDNSu32)(end - ptr));
+        if (utf8CharacterLen == 0)
+        {
+            return ptr;
+        }
+        ptr += utf8CharacterLen;
+    }
+    return mDNSNULL;
+}
+
+mDNSlocal mDNSBool mDNSAreUTF8Bytes(const mDNSu8 *const bytes, const mDNSu32 len)
+{
+    return (mDNSLocateFirstMalformedUTF8Byte(bytes, len) == mDNSNULL);
+}
+
+mDNSexport mDNSBool mDNSAreUTF8String(const char *const str)
+{
+    return mDNSAreUTF8Bytes((const mDNSu8 *)str, mDNSPlatformStrLen(str));
+}
+
+mDNSexport mDNSu32 GetEffectiveTTL(const uDNS_LLQType LLQType, mDNSu32 ttl)      // TTL in seconds
+{
+    if      (LLQType == uDNS_LLQ_Entire) ttl = kLLQ_DefLease;
+    else if (LLQType == uDNS_LLQ_Events)
+    {
+        // If the TTL is -1 for uDNS LLQ event packet, that means "remove"
+        if (ttl == 0xFFFFFFFF) ttl = 0;
+        else ttl = kLLQ_DefLease;
+    }
+    else    // else not LLQ (standard uDNS response)
+    {
+        // The TTL is already capped to a maximum value in GetLargeResourceRecord, but just to be extra safe we
+        // also do this check here to make sure we can't get overflow below when we add a quarter to the TTL
+        if (ttl > 0x60000000UL / mDNSPlatformOneSecond) ttl = 0x60000000UL / mDNSPlatformOneSecond;
+
+        ttl = RRAdjustTTL(ttl);
+
+        // For mDNS, TTL zero means "delete this record"
+        // For uDNS, TTL zero means: this data is true at this moment, but don't cache it.
+        // For the sake of network efficiency, we impose a minimum effective TTL of 15 seconds.
+        // This means that we'll do our 80, 85, 90, 95% queries at 12.00, 12.75, 13.50, 14.25 seconds
+        // respectively, and then if we get no response, delete the record from the cache at 15 seconds.
+        // This gives the server up to three seconds to respond between when we send our 80% query at 12 seconds
+        // and when we delete the record at 15 seconds. Allowing cache lifetimes less than 15 seconds would
+        // (with the current code) result in the server having even less than three seconds to respond
+        // before we deleted the record and reported a "remove" event to any active questions.
+        // Furthermore, with the current code, if we were to allow a TTL of less than 2 seconds
+        // then things really break (e.g. we end up making a negative cache entry).
+        // In the future we may want to revisit this and consider properly supporting non-cached (TTL=0) uDNS answers.
+        if (ttl < 15) ttl = 15;
+    }
+
+    return ttl;
+}
+
+// ***************************************************************************
+// MARK: - Domain Name Utility Functions
+
 
 mDNSexport mDNSBool SameDomainLabel(const mDNSu8 *a, const mDNSu8 *b)
 {
@@ -505,13 +930,17 @@ mDNSexport mDNSBool SameDomainLabel(const mDNSu8 *a, const mDNSu8 *b)
     return(mDNStrue);
 }
 
-#endif // !APPLE_OSX_mDNSResponder
 
 mDNSexport mDNSBool SameDomainName(const domainname *const d1, const domainname *const d2)
 {
-    const mDNSu8 *      a   = d1->c;
-    const mDNSu8 *      b   = d2->c;
-    const mDNSu8 *const max = d1->c + MAX_DOMAIN_NAME;          // Maximum that's valid
+    return(SameDomainNameBytes(d1->c, d2->c));
+}
+
+mDNSexport mDNSBool SameDomainNameBytes(const mDNSu8 *const d1, const mDNSu8 *const d2)
+{
+    const mDNSu8 *      a   = d1;
+    const mDNSu8 *      b   = d2;
+    const mDNSu8 *const max = d1 + MAX_DOMAIN_NAME; // Maximum that's valid
 
     while (*a || *b)
     {
@@ -530,6 +959,21 @@ mDNSexport mDNSBool SameDomainNameCS(const domainname *const d1, const domainnam
     mDNSu16 l1 = DomainNameLength(d1);
     mDNSu16 l2 = DomainNameLength(d2);
     return(l1 <= MAX_DOMAIN_NAME && l1 == l2 && mDNSPlatformMemSame(d1, d2, l1));
+}
+
+mDNSexport mDNSBool IsSubdomain(const domainname *const subdomain, const domainname *const domain)
+{
+    mDNSBool isSubdomain = mDNSfalse;
+    const int subdomainLabelCount = CountLabels(subdomain);
+    const int domainLabelCount = CountLabels(domain);
+
+    if (subdomainLabelCount >= domainLabelCount)
+    {
+        const domainname *const parentDomain = SkipLeadingLabels(subdomain, subdomainLabelCount - domainLabelCount);
+        isSubdomain = SameDomainName(parentDomain, domain);
+    }
+
+    return isSubdomain;
 }
 
 mDNSexport mDNSBool IsLocalDomain(const domainname *d)
@@ -560,6 +1004,11 @@ mDNSexport mDNSBool IsLocalDomain(const domainname *d)
     return(mDNSfalse);
 }
 
+mDNSexport mDNSBool IsRootDomain(const domainname *const d)
+{
+    return (d->c[0] == 0);
+}
+
 mDNSexport const mDNSu8 *LastLabel(const domainname *d)
 {
     const mDNSu8 *p = d->c;
@@ -576,15 +1025,26 @@ mDNSexport const mDNSu8 *LastLabel(const domainname *d)
 // For the FQDN "com." it returns 5 (length byte, three data bytes, final zero)
 // Legal results are 1 (just root label) to 256 (MAX_DOMAIN_NAME)
 // If the given domainname is invalid, result is 257 (MAX_DOMAIN_NAME+1)
-mDNSexport mDNSu16 DomainNameLengthLimit(const domainname *const name, const mDNSu8 *limit)
+mDNSexport mDNSu16 DomainNameLengthLimit(const domainname *const name, const mDNSu8 *const limit)
 {
-    const mDNSu8 *src = name->c;
-    while (src < limit && *src <= MAX_DOMAIN_LABEL)
+    return(DomainNameBytesLength(name->c, limit));
+}
+
+mDNSexport mDNSu16 DomainNameBytesLength(const mDNSu8 *const name, const mDNSu8 *const limit)
+{
+    const mDNSu8 *src = name;
+    while ((!limit || (src < limit)) && src && (*src <= MAX_DOMAIN_LABEL))
     {
-        if (*src == 0) return((mDNSu16)(src - name->c + 1));
+        if (*src == 0) return((mDNSu16)(src - name + 1));
         src += 1 + *src;
+        if (src - name >= MAX_DOMAIN_NAME) return(MAX_DOMAIN_NAME+1);
     }
     return(MAX_DOMAIN_NAME+1);
+}
+
+mDNSexport mDNSu8 DomainLabelLength(const domainlabel *const label)
+{
+    return label->c[0];
 }
 
 // CompressedDomainNameLength returns the length of a domain name INCLUDING the byte
@@ -659,9 +1119,10 @@ mDNSexport mDNSu8 *AppendLiteralLabelString(domainname *const name, const char *
 // AppendDNSNameString returns mDNSNULL.
 mDNSexport mDNSu8 *AppendDNSNameString(domainname *const name, const char *cstring)
 {
-    const char   *cstr      = cstring;
+    const char   *     cstr = cstring;
     mDNSu8       *      ptr = name->c + DomainNameLength(name) - 1; // Find end of current name
     const mDNSu8 *const lim = name->c + MAX_DOMAIN_NAME - 1;        // Limit of how much we can add (not counting final zero)
+    if (cstr[0] == '.' && cstr[1] == '\0') cstr++;                  // If the domain to be appended is root domain, skip it.
     while (*cstr && ptr < lim)                                      // While more characters, and space to put them...
     {
         mDNSu8 *lengthbyte = ptr++;                                 // Record where the length is going to go
@@ -843,10 +1304,6 @@ mDNSexport mDNSu8 *ConstructServiceName(domainname *const fqdn,
     mDNSu8 *dst = fqdn->c;
     const mDNSu8 *src;
     const char *errormsg;
-#if APPLE_OSX_mDNSResponder
-    mDNSBool loggedUnderscore = mDNSfalse;
-    static char typeBuf[MAX_ESCAPED_DOMAIN_NAME];
-#endif
 
     // In the case where there is no name (and ONLY in that case),
     // a single-label subtype is allowed as the first label of a three-part "type"
@@ -861,7 +1318,7 @@ mDNSexport mDNSu8 *ConstructServiceName(domainname *const fqdn,
                 const mDNSu8 *s2 = s1 + 1 + s1[0];
                 if (s2[0] && s2[0] < 0x40 && s2[1+s2[0]] == 0)  // and we have three and only three labels
                 {
-                    static const mDNSu8 SubTypeLabel[5] = mDNSSubTypeLabel;
+                    static const mDNSu8 MDNS_NONSTRING SubTypeLabel[5] = mDNSSubTypeLabel;
                     src = s0;                                   // Copy the first label
                     len = *src;
                     for (i=0; i <= len;                      i++) *dst++ = *src++;
@@ -871,7 +1328,7 @@ mDNSexport mDNSu8 *ConstructServiceName(domainname *const fqdn,
                     // Special support to enable the DNSServiceBrowse call made by Bonjour Browser
                     // For these queries, we retract the "._sub" we just added between the subtype and the main type
                     // Remove after Bonjour Browser is updated to use DNSServiceQueryRecord instead of DNSServiceBrowse
-                    if (SameDomainName((domainname*)s0, (const domainname*)"\x09_services\x07_dns-sd\x04_udp"))
+                    if (SameDomainName((const domainname*)s0, (const domainname*)"\x09_services\x07_dns-sd\x04_udp"))
                         dst -= sizeof(SubTypeLabel);
                 }
             }
@@ -892,8 +1349,9 @@ mDNSexport mDNSu8 *ConstructServiceName(domainname *const fqdn,
     len = *src;
     if (len < 2 || len > 16)
     {
-        LogMsg("Bad service type in %#s.%##s%##s Application protocol name must be underscore plus 1-15 characters. "
-               "See <http://www.dns-sd.org/ServiceTypes.html>", name->c, type->c, domain->c);
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT, "Bad service type in " PRI_DM_LABEL "." PRI_DM_NAME PRI_DM_NAME" Application protocol name must be "
+            "underscore plus 1-15 characters. See <http://www.dns-sd.org/ServiceTypes.html>",
+            DM_LABEL_PARAM(name), DM_NAME_PARAM(type), DM_NAME_PARAM(domain));
     }
     if (len < 2 || len >= 0x40 || (len > 16 && !SameDomainName(domain, &localdomain))) return(mDNSNULL);
     if (src[1] != '_') { errormsg = "Application protocol name must begin with underscore"; goto fail; }
@@ -906,14 +1364,6 @@ mDNSexport mDNSu8 *ConstructServiceName(domainname *const fqdn,
         // with the same rule as hyphens
         if ((src[i] == '-' || src[i] == '_') && i > 2 && i < len)
         {
-#if APPLE_OSX_mDNSResponder
-            if (src[i] == '_' && loggedUnderscore == mDNSfalse)
-            {
-                ConvertDomainNameToCString(type, typeBuf);
-                LogInfo("ConstructServiceName: Service type with non-leading underscore %s", typeBuf);
-                loggedUnderscore = mDNStrue;
-            }
-#endif
             continue;
         }
         errormsg = "Application protocol name must contain only letters, digits, and hyphens";
@@ -936,7 +1386,8 @@ mDNSexport mDNSu8 *ConstructServiceName(domainname *const fqdn,
     return(dst);
 
 fail:
-    LogMsg("ConstructServiceName: %s: %#s.%##s%##s", errormsg, name->c, type->c, domain->c);
+    LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT, "ConstructServiceName: " PUB_S ": " PRI_DM_LABEL "." PRI_DM_NAME PRI_DM_NAME , errormsg,
+        DM_LABEL_PARAM(name), DM_NAME_PARAM(type), DM_NAME_PARAM(domain));
     return(mDNSNULL);
 }
 
@@ -1153,10 +1604,7 @@ mDNSexport void IncrementLabelSuffix(domainlabel *name, mDNSBool RichText)
 }
 
 // ***************************************************************************
-#if COMPILER_LIKES_PRAGMA_MARK
-#pragma mark -
-#pragma mark - Resource Record Utility Functions
-#endif
+// MARK: - Resource Record Utility Functions
 
 // Set up a AuthRecord with sensible default values.
 // These defaults may be overwritten with new values before mDNS_Register is called
@@ -1172,15 +1620,21 @@ mDNSexport void mDNS_SetupResourceRecord(AuthRecord *rr, RData *RDataStorage, mD
 
     if (InterfaceID == mDNSInterface_LocalOnly && artype != AuthRecordLocalOnly)
     {
-        LogMsg("mDNS_SetupResourceRecord: ERROR!! Mismatch LocalOnly record InterfaceID %p called with artype %d", InterfaceID, artype);
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT,
+            "mDNS_SetupResourceRecord: ERROR!! Mismatch LocalOnly record InterfaceID %p called with artype %u",
+            InterfaceID, artype);
     }
     else if (InterfaceID == mDNSInterface_P2P && artype != AuthRecordP2P)
     {
-        LogMsg("mDNS_SetupResourceRecord: ERROR!! Mismatch P2P record InterfaceID %p called with artype %d", InterfaceID, artype);
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT,
+            "mDNS_SetupResourceRecord: ERROR!! Mismatch P2P record InterfaceID %p called with artype %u",
+            InterfaceID, artype);
     }
     else if (!InterfaceID && (artype == AuthRecordP2P || artype == AuthRecordLocalOnly))
     {
-        LogMsg("mDNS_SetupResourceRecord: ERROR!! Mismatch InterfaceAny record InterfaceID %p called with artype %d", InterfaceID, artype);
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT,
+            "mDNS_SetupResourceRecord: ERROR!! Mismatch InterfaceAny record InterfaceID %p called with artype %u",
+            InterfaceID, artype);
     }
 
     // Don't try to store a TTL bigger than we can represent in platform time units
@@ -1196,11 +1650,7 @@ mDNSexport void mDNS_SetupResourceRecord(AuthRecord *rr, RData *RDataStorage, mD
     rr->resrec.rrtype            = rrtype;
     rr->resrec.rrclass           = kDNSClass_IN;
     rr->resrec.rroriginalttl     = ttl;
-#if MDNSRESPONDER_SUPPORTS(APPLE, QUERIER)
-    rr->resrec.dnsservice        = NULL;
-#else
     rr->resrec.rDNSServer        = mDNSNULL;
-#endif
 //	rr->resrec.rdlength          = MUST set by client and/or in mDNS_Register_internal
 //	rr->resrec.rdestimate        = set in mDNS_Register_internal
 //	rr->resrec.rdata             = MUST be set by client
@@ -1217,7 +1667,7 @@ mDNSexport void mDNS_SetupResourceRecord(AuthRecord *rr, RData *RDataStorage, mD
     rr->Additional1       = mDNSNULL;
     rr->Additional2       = mDNSNULL;
     rr->DependentOn       = mDNSNULL;
-    rr->RRSet             = mDNSNULL;
+    rr->RRSet             = 0;
     rr->RecordCallback    = Callback;
     rr->RecordContext     = Context;
 
@@ -1267,7 +1717,7 @@ mDNSexport void mDNS_SetupQuestion(DNSQuestion *const q, const mDNSInterfaceID I
     AssignDomainName(&q->qname, name);
     q->qtype               = qtype;
     q->qclass              = kDNSClass_IN;
-    q->LongLived           = (qtype == kDNSType_PTR);
+    q->LongLived           = mDNSfalse;
     q->ExpectUnique        = (qtype != kDNSType_PTR);
     q->ForceMCast          = mDNSfalse;
     q->ReturnIntermed      = mDNSfalse;
@@ -1329,8 +1779,8 @@ mDNSexport mDNSu32 RDataHashValue(const ResourceRecord *const rr)
 
     case kDNSType_NSEC: {
         int dlen;
-        dlen = DomainNameLength((domainname *)rdb->data);
-        sum = DomainNameHashValue((domainname *)rdb->data);
+        dlen = DomainNameLength(&rdb->name);
+        sum = DomainNameHashValue(&rdb->name);
         ptr += dlen;
         len -= dlen;
         fallthrough();
@@ -1359,7 +1809,7 @@ mDNSexport mDNSu32 RDataHashValue(const ResourceRecord *const rr)
 mDNSexport mDNSBool SameRDataBody(const ResourceRecord *const r1, const RDataBody *const r2, DomainNameComparisonFn *samename)
 {
     const RDataBody2 *const b1 = (RDataBody2 *)r1->rdata->u.data;
-    const RDataBody2 *const b2 = (RDataBody2 *)r2;
+    const RDataBody2 *const b2 = (const RDataBody2 *)r2;
     switch(r1->rrtype)
     {
     case kDNSType_NS:
@@ -1409,11 +1859,21 @@ mDNSexport mDNSBool SameRDataBody(const ResourceRecord *const r1, const RDataBod
         //
         // Note: rdlength of both the RData are same (ensured by the caller) and hence we can
         // use just r1->rdlength below
+        //
+        // Use DomainNameLengthLimit() to bound the domain name length calculation to the
+        // rdlength of the NSEC record. This prevents an integer underflow in the
+        // mDNSPlatformMemSame() call below when rdlength is less than the domain name
+        // length. Such an abnormal situation can arise when rdlength is 0, but a stale domain
+        // name is contained in the RDATA buffer.
 
-        int dlen1 = DomainNameLength((domainname *)b1->data);
-        int dlen2 = DomainNameLength((domainname *)b2->data);
+        const int dlen1 = DomainNameLengthLimit(&b1->name, b1->data + r1->rdlength);
+        const int dlen2 = DomainNameLengthLimit(&b2->name, b2->data + r1->rdlength);
+        if ((dlen1 > MAX_DOMAIN_NAME) || (dlen2 > MAX_DOMAIN_NAME))
+        {
+            return mDNSfalse;
+        }
         return (mDNSBool)(dlen1 == dlen2 &&
-                          samename((domainname *)b1->data, (domainname *)b2->data) &&
+                          samename(&b1->name, &b2->name) &&
                           mDNSPlatformMemSame(b1->data + dlen1, b2->data + dlen2, r1->rdlength - dlen1));
     }
 
@@ -1421,7 +1881,7 @@ mDNSexport mDNSBool SameRDataBody(const ResourceRecord *const r1, const RDataBod
     }
 }
 
-mDNSexport mDNSBool BitmapTypeCheck(mDNSu8 *bmap, int bitmaplen, mDNSu16 type)
+mDNSexport mDNSBool BitmapTypeCheck(const mDNSu8 *bmap, int bitmaplen, mDNSu16 type)
 {
     int win, wlen;
     int wintype;
@@ -1478,14 +1938,18 @@ mDNSexport mDNSBool BitmapTypeCheck(mDNSu8 *bmap, int bitmaplen, mDNSu16 type)
 mDNSexport mDNSBool RRAssertsExistence(const ResourceRecord *const rr, mDNSu16 type)
 {
     const RDataBody2 *const rdb = (RDataBody2 *)rr->rdata->u.data;
-    mDNSu8 *nsec = (mDNSu8 *)rdb->data;
+    const mDNSu8 *nsec = rdb->data;
     int len, bitmaplen;
-    mDNSu8 *bmap;
+    const mDNSu8 *bmap;
 
     if (rr->rrtype != kDNSType_NSEC) return mDNSfalse;
 
-    len = DomainNameLength((domainname *)nsec);
-
+    len = DomainNameLength(&rdb->name);
+    // If the domain name in the NSEC RDATA is malformed, then this is an invalid NSEC record.
+    if (len > MAX_DOMAIN_NAME)
+    {
+        return mDNSfalse;
+    }
     bitmaplen = rr->rdlength - len;
     bmap = nsec + len;
     return (BitmapTypeCheck(bmap, bitmaplen, type));
@@ -1500,6 +1964,52 @@ mDNSexport mDNSBool RRAssertsNonexistence(const ResourceRecord *const rr, mDNSu1
     return !RRAssertsExistence(rr, type);
 }
 
+mDNSexport mDNSBool RRTypeAnswersQuestionType(const ResourceRecord *const rr, const mDNSu16 qtype,
+    const RRTypeAnswersQuestionTypeFlags flags)
+{
+    (void) flags;
+
+    // OPT should not answer any questions.
+    if (rr->rrtype == kDNSType_OPT)
+    {
+        return mDNSfalse;
+    }
+
+    // CNAME answers any questions, except negative CNAME. (this function is not responsible to check that)
+    if (rr->rrtype == kDNSType_CNAME)
+    {
+        return mDNStrue;
+    }
+
+    // The most usual case where the record type matches the question type.
+    if (rr->rrtype == qtype)
+    {
+        return mDNStrue;
+    }
+
+    // If question asks for any DNS record type, then any record type can answer this question.
+    if (qtype == kDNSQType_ANY)
+    {
+        return mDNStrue;
+    }
+
+    // If the mDNS NSEC record asserts the nonexistence of the question type, then it answers the question type
+    // negatively.
+    if (MULTICAST_NSEC(rr) && RRAssertsNonexistence(rr, qtype))
+    {
+        return mDNStrue;
+    }
+
+
+    return mDNSfalse;
+}
+
+
+mDNSlocal mDNSBool RRIsResolvedBymDNS(const ResourceRecord *const rr)
+{
+    return (rr->InterfaceID != 0);
+}
+
 // ResourceRecordAnswersQuestion returns mDNStrue if the given resource record is a valid answer to the given question.
 // SameNameRecordAnswersQuestion is the same, except it skips the expensive SameDomainName() call.
 // SameDomainName() is generally cheap when the names don't match, but expensive when they do match,
@@ -1509,8 +2019,6 @@ mDNSexport mDNSBool RRAssertsNonexistence(const ResourceRecord *const rr, mDNSu1
 
 mDNSlocal mDNSBool SameNameRecordAnswersQuestion(const ResourceRecord *const rr, mDNSBool isAuthRecord, const DNSQuestion *const q)
 {
-    mDNSBool checkType = mDNStrue;
-
     // LocalOnly/P2P questions can be answered with AuthRecordAny in this function. LocalOnly/P2P records
     // are handled in LocalOnlyRecordAnswersQuestion
     if (LocalOnlyOrP2PInterface(rr->InterfaceID))
@@ -1518,46 +2026,52 @@ mDNSlocal mDNSBool SameNameRecordAnswersQuestion(const ResourceRecord *const rr,
         LogMsg("SameNameRecordAnswersQuestion: ERROR!! called with LocalOnly ResourceRecord %p, Question %p", rr->InterfaceID, q->InterfaceID);
         return mDNSfalse;
     }
-    if (q->Suppressed)
+    if (q->Suppressed && (!q->ForceCNAMEFollows || (rr->rrtype != kDNSType_CNAME)))
         return mDNSfalse;
 
     if (rr->InterfaceID &&
         q->InterfaceID && q->InterfaceID != mDNSInterface_LocalOnly &&
         rr->InterfaceID != q->InterfaceID) return(mDNSfalse);
 
-    // Resource record received via unicast, the resolver group ID should match ?
-    if (!isAuthRecord && !rr->InterfaceID)
     {
-        if (mDNSOpaque16IsZero(q->TargetQID)) return(mDNSfalse);
-#if MDNSRESPONDER_SUPPORTS(APPLE, QUERIER)
-        if (rr->dnsservice != q->dnsservice) return(mDNSfalse);
-#else
-        const mDNSu32 idr = rr->rDNSServer ? rr->rDNSServer->resGroupID : 0;
-        const mDNSu32 idq = q->qDNSServer ? q->qDNSServer->resGroupID : 0;
-        if (idr != idq) return(mDNSfalse);
-#endif
-    }
+        const mDNSBool resolvedBymDNS = RRIsResolvedBymDNS(rr);
+        mDNSBool ismDNSQuestion = mDNSOpaque16IsZero(q->TargetQID);
 
-    // If ResourceRecord received via multicast, but question was unicast, then shouldn't use record to answer this question
-    if (rr->InterfaceID && !mDNSOpaque16IsZero(q->TargetQID)) return(mDNSfalse);
+        // If the record is resolved via the non-mDNS channel, the server or service used should match.
+        if (!isAuthRecord && !resolvedBymDNS)
+        {
+            if (ismDNSQuestion)
+            {
+                return mDNSfalse;
+            }
+            const mDNSu32 idr = rr->rDNSServer ? rr->rDNSServer->resGroupID : 0;
+            const mDNSu32 idq = q->qDNSServer ? q->qDNSServer->resGroupID : 0;
+            if (idr != idq) return(mDNSfalse);
+        }
+
+        // mDNS records can only be used to answer mDNS questions.
+        if (resolvedBymDNS && !ismDNSQuestion)
+        {
+            return mDNSfalse;
+        }
+    }
 
     // CNAME answers question of any type and a negative cache record should not prevent us from querying other
     // valid types at the same name.
     if (rr->rrtype == kDNSType_CNAME && rr->RecordType == kDNSRecordTypePacketNegative && rr->rrtype != q->qtype)
          return mDNSfalse;
 
-#if MDNSRESPONDER_SUPPORTS(APPLE, DNSSECv2)
-    if (enables_dnssec_validation(q) && record_type_answers_dnssec_question(rr, q->qtype)) checkType = mDNSfalse;
-#endif // MDNSRESPONDER_SUPPORTS(APPLE, DNSSECv2)
-
     // RR type CNAME matches any query type. QTYPE ANY matches any RR type. QCLASS ANY matches any RR class.
-    if (checkType && !RRTypeAnswersQuestionType(rr,q->qtype)) return(mDNSfalse);
+    RRTypeAnswersQuestionTypeFlags flags = kRRTypeAnswersQuestionTypeFlagsNone;
+
+    const mDNSBool typeMatches = RRTypeAnswersQuestionType(rr, q->qtype, flags);
+    if (!typeMatches)
+    {
+        return(mDNSfalse);
+    }
+
     if (rr->rrclass != q->qclass && q->qclass != kDNSQClass_ANY) return(mDNSfalse);
 
-#if APPLE_OSX_mDNSResponder
-    if (!mDNSPlatformValidRecordForQuestion(rr, q))
-        return mDNSfalse;
-#endif // APPLE_OSX_mDNSResponder
 
     return(mDNStrue);
 }
@@ -1658,8 +2172,15 @@ mDNSexport mDNSBool LocalOnlyRecordAnswersQuestion(AuthRecord *const ar, const D
 
     if (ar->ARType != AuthRecordLocalOnly && rr->InterfaceID && !mDNSOpaque16IsZero(q->TargetQID)) return(mDNSfalse);
 
+
     // RR type CNAME matches any query type. QTYPE ANY matches any RR type. QCLASS ANY matches any RR class.
-    if (!RRTypeAnswersQuestionType(rr,q->qtype)) return(mDNSfalse);
+    RRTypeAnswersQuestionTypeFlags flags = kRRTypeAnswersQuestionTypeFlagsNone;
+    const mDNSBool typeMatches = RRTypeAnswersQuestionType(rr, q->qtype, flags);
+    if (!typeMatches)
+    {
+        return mDNSfalse;
+    }
+
     if (rr->rrclass != q->qclass && q->qclass != kDNSQClass_ANY) return(mDNSfalse);
 
     return(rr->namehash == q->qnamehash && SameDomainName(rr->name, &q->qname));
@@ -1679,25 +2200,25 @@ mDNSexport mDNSBool AnyTypeRecordAnswersQuestion(const AuthRecord *const ar, con
         q->InterfaceID && q->InterfaceID != mDNSInterface_LocalOnly &&
         rr->InterfaceID != q->InterfaceID) return(mDNSfalse);
 
-    // Resource record received via unicast, the resolver group ID should match ?
-    // Note that Auth Records are normally setup with NULL InterfaceID and
-    // both the DNSServers are assumed to be NULL in that case
-    if (!rr->InterfaceID)
     {
-#if MDNSRESPONDER_SUPPORTS(APPLE, QUERIER)
-        if (rr->dnsservice != q->dnsservice) return(mDNSfalse);
-#else
-        const mDNSu32 idr = rr->rDNSServer ? rr->rDNSServer->resGroupID : 0;
-        const mDNSu32 idq = q->qDNSServer ? q->qDNSServer->resGroupID : 0;
-        if (idr != idq) return(mDNSfalse);
-#endif
-#if MDNSRESPONDER_SUPPORTS(APPLE, RANDOM_AWDL_HOSTNAME)
-        if (!mDNSPlatformValidRecordForInterface(ar, q->InterfaceID)) return(mDNSfalse);
-#endif
-    }
+        const mDNSBool resolvedByMDNS = RRIsResolvedBymDNS(rr);
+        // Resource record received via non-mDNS channel, the server or service should match.
+        // Note that Auth Records are normally setup with NULL InterfaceID and
+        // both the DNSServers are assumed to be NULL in that case
+        if (!resolvedByMDNS)
+        {
+            const mDNSu32 idr = rr->rDNSServer ? rr->rDNSServer->resGroupID : 0;
+            const mDNSu32 idq = q->qDNSServer ? q->qDNSServer->resGroupID : 0;
+            if (idr != idq) return(mDNSfalse);
+        }
 
-    // If ResourceRecord received via multicast, but question was unicast, then shouldn't use record to answer this question
-    if (rr->InterfaceID && !mDNSOpaque16IsZero(q->TargetQID)) return(mDNSfalse);
+        // mDNS records can only be used to answer mDNS questions.
+        const mDNSBool isMDNSQuestion = mDNSOpaque16IsZero(q->TargetQID);
+        if (resolvedByMDNS && !isMDNSQuestion)
+        {
+            return mDNSfalse;
+        }
+    }
 
     if (rr->rrclass != q->qclass && q->qclass != kDNSQClass_ANY) return(mDNSfalse);
 
@@ -1711,24 +2232,29 @@ mDNSexport mDNSBool AnyTypeRecordAnswersQuestion(const AuthRecord *const ar, con
 // mDNSCoreReceiveResponse when this function is called.
 mDNSexport mDNSBool ResourceRecordAnswersUnicastResponse(const ResourceRecord *const rr, const DNSQuestion *const q)
 {
-    mDNSBool checkType = mDNStrue;
-
     if (q->Suppressed)
         return mDNSfalse;
 
-    // For resource records created using multicast, the InterfaceIDs have to match
+    // For resource records created using multicast or DNS push, the InterfaceIDs have to match.
     if (rr->InterfaceID &&
         q->InterfaceID && rr->InterfaceID != q->InterfaceID) return(mDNSfalse);
 
-    // If ResourceRecord received via multicast, but question was unicast, then shouldn't use record to answer this question.
-    if (rr->InterfaceID && !mDNSOpaque16IsZero(q->TargetQID)) return(mDNSfalse);
-
-#if MDNSRESPONDER_SUPPORTS(APPLE, DNSSECv2)
-    if (enables_dnssec_validation(q) && record_type_answers_dnssec_question(rr, q->qtype)) checkType = mDNSfalse;
-#endif // MDNSRESPONDER_SUPPORTS(APPLE, DNSSECv2)
+    // If record is resolved by mDNS, but question is non-mDNS, then should not use it to answer this question.
+    const mDNSBool resolvedByMDNS = RRIsResolvedBymDNS(rr);
+    const mDNSBool isMDNSQuestion = mDNSOpaque16IsZero(q->TargetQID);
+    if (resolvedByMDNS && !isMDNSQuestion)
+    {
+        return mDNSfalse;
+    }
 
     // RR type CNAME matches any query type. QTYPE ANY matches any RR type. QCLASS ANY matches any RR class.
-    if (checkType && !RRTypeAnswersQuestionType(rr,q->qtype)) return(mDNSfalse);
+    RRTypeAnswersQuestionTypeFlags flags = kRRTypeAnswersQuestionTypeFlagsNone;
+
+    const mDNSBool typeMatches = RRTypeAnswersQuestionType(rr, q->qtype, flags);
+    if (!typeMatches)
+    {
+        return(mDNSfalse);
+    }
 
     if (rr->rrclass != q->qclass && q->qclass != kDNSQClass_ANY) return(mDNSfalse);
 
@@ -1781,15 +2307,23 @@ mDNSexport mDNSu16 GetRDLength(const ResourceRecord *const rr, mDNSBool estimate
 
         case kDNSType_OPT:  return(rr->rdlength);
 
-        case kDNSType_NSEC: {
-            domainname *next = (domainname *)rd->data;
-            int dlen = DomainNameLength(next);
-            //
-            if (UNICAST_NSEC(rr))
-                return (mDNSu16)(CompressedDomainNameLength(next, name) + rr->rdlength - dlen);
-            else
+        case kDNSType_NSEC:
+        {
+            const domainname *const next = (const domainname *)rd->data;
+            const int dlen = DomainNameLength(next);
+            if (MULTICAST_NSEC(rr))
+            {
                 return (mDNSu16)((estimate ? 2 : dlen) + rr->rdlength - dlen);
+            }
+            else
+            {
+                // Unicast NSEC does not do name compression. Therefore, we can return `rdlength` directly.
+                // See [RFC 4034 4.1.1.](https://datatracker.ietf.org/doc/html/rfc4034#section-4.1.1).
+                return rr->rdlength;
+            }
         }
+
+        case kDNSType_TSR: return(sizeof(rd->tsr_value));
 
         default:            debugf("Warning! Don't know how to get length of resource type %d", rr->rrtype);
             return(rr->rdlength);
@@ -1847,11 +2381,49 @@ mDNSexport mDNSBool ValidateRData(const mDNSu16 rrtype, const mDNSu16 rdlength, 
     }
 }
 
+mDNSexport const mDNSu8 * ResourceRecordGetRDataBytesPointer(const ResourceRecord *const rr,
+    mDNSu8 * const bytesBuffer, const mDNSu16 bufferSize, mDNSu16 *const outRDataLen, mStatus *const outError)
+{
+    mStatus err;
+    const mDNSu8 *rdataBytes = mDNSNULL;
+    mDNSu16 rdataLen = 0;
+    switch (rr->rrtype)
+    {
+        case kDNSType_SOA:
+        case kDNSType_MX:
+        case kDNSType_AFSDB:
+        case kDNSType_RT:
+        case kDNSType_MINFO:
+        case kDNSType_RP:
+        case kDNSType_SRV:
+        case kDNSType_PX:
+        case kDNSType_KX:
+        case kDNSType_OPT:
+        case kDNSType_NSEC:
+        case kDNSType_TSR:
+        {
+            const mDNSu8 *const rdataBytesEnd = putRData(mDNSNULL, bytesBuffer, bytesBuffer + bufferSize, rr);
+            mdns_require_action_quiet(rdataBytesEnd && (rdataBytesEnd > bytesBuffer), exit, err = mStatus_BadParamErr);
+
+            rdataBytes = bytesBuffer;
+            rdataLen = (rdataBytesEnd - bytesBuffer);
+            break;
+        }
+        default:
+            rdataBytes = rr->rdata->u.data;
+            rdataLen = rr->rdlength;
+            break;
+    }
+    err = mStatus_NoError;
+
+exit:
+    mdns_assign(outRDataLen, rdataLen);
+    mdns_assign(outError, err);
+    return rdataBytes;
+}
+
 // ***************************************************************************
-#if COMPILER_LIKES_PRAGMA_MARK
-#pragma mark -
-#pragma mark - DNS Message Creation Functions
-#endif
+// MARK: - DNS Message Creation Functions
 
 mDNSexport void InitializeDNSMessage(DNSMessageHeader *h, mDNSOpaque16 id, mDNSOpaque16 flags)
 {
@@ -2040,6 +2612,7 @@ mDNSexport mDNSu8 *putRData(const DNSMessage *const msg, mDNSu8 *ptr, const mDNS
         ptr = putVal16(ptr, rdb->mx.preference);
         return(putDomainNameAsLabels(msg, ptr, limit, &rdb->mx.exchange));
 
+    case kDNSType_MINFO:
     case kDNSType_RP:   ptr = putDomainNameAsLabels(msg, ptr, limit, &rdb->rp.mbox);
         if (!ptr) return(mDNSNULL);
         ptr = putDomainNameAsLabels(msg, ptr, limit, &rdb->rp.txt);
@@ -2067,16 +2640,23 @@ mDNSexport mDNSu8 *putRData(const DNSMessage *const msg, mDNSu8 *ptr, const mDNS
         *ptr++ = rdb->srv.port.b[1];
         return(putDomainNameAsLabels(msg, ptr, limit, &rdb->srv.target));
 
+    case kDNSType_TSR:  {
+            // tsr timestamp on wire is relative time since received.
+            mDNSs32 tsr_relative = mDNSPlatformContinuousTimeSeconds() - rdb->tsr_value;
+            ptr = putVal32(ptr, tsr_relative);
+            return(ptr);
+        }
+
     case kDNSType_OPT:  {
         int len = 0;
         const rdataOPT *opt;
         const rdataOPT *const end = (const rdataOPT *)&rr->rdata->u.data[rr->rdlength];
-        for (opt = &rr->rdata->u.opt[0]; opt < end; opt++) 
+        for (opt = &rr->rdata->u.opt[0]; opt < end; opt++)
             len += DNSOpt_Data_Space(opt);
-        if (ptr + len > limit) 
-        { 
-            LogMsg("ERROR: putOptRData - out of space"); 
-            return mDNSNULL; 
+        if (ptr + len > limit)
+        {
+            LogMsg("ERROR: putOptRData - out of space");
+            return mDNSNULL;
         }
         for (opt = &rr->rdata->u.opt[0]; opt < end; opt++)
         {
@@ -2116,6 +2696,16 @@ mDNSexport mDNSu8 *putRData(const DNSMessage *const msg, mDNSu8 *ptr, const mDNS
                 *ptr++ = opt->u.tracer.platf;
                 ptr    = putVal32(ptr, opt->u.tracer.mDNSv);
                 break;
+            case kDNSOpt_TSR:
+                {
+                    mDNSs32 tsr_relative = mDNSPlatformContinuousTimeSeconds() - opt->u.tsr.timeStamp;
+                    ptr = putVal32(ptr, tsr_relative);
+                    ptr = putVal32(ptr, opt->u.tsr.hostkeyHash);
+                    ptr = putVal16(ptr, opt->u.tsr.recIndex);
+                }
+                break;
+            default:
+                break;
             }
         }
         return ptr;
@@ -2124,8 +2714,8 @@ mDNSexport mDNSu8 *putRData(const DNSMessage *const msg, mDNSu8 *ptr, const mDNS
     case kDNSType_NSEC: {
         // For NSEC records, rdlength represents the exact number of bytes
         // of in memory storage.
-        mDNSu8 *nsec = (mDNSu8 *)rdb->data;
-        domainname *name = (domainname *)nsec;
+        const mDNSu8 *nsec = (const mDNSu8 *)rdb->data;
+        const domainname *name = (const domainname *)nsec;
         const int dlen = DomainNameLength(name);
         nsec += dlen;
         // This function is called when we are sending a NSEC record as part of mDNS,
@@ -2133,7 +2723,7 @@ mDNSexport mDNSu8 *putRData(const DNSMessage *const msg, mDNSu8 *ptr, const mDNS
         // NSEC record. The only time compression is used that when we are sending it
         // in mDNS (indicated by non-NULL "msg") and hence we handle mDNS case
         // separately.
-        if (!UNICAST_NSEC(rr))
+        if (MULTICAST_NSEC(rr))
         {
             mDNSu8 *save = ptr;
             int i, j, wlen;
@@ -2155,13 +2745,27 @@ mDNSexport mDNSu8 *putRData(const DNSMessage *const msg, mDNSu8 *ptr, const mDNS
             for (i=wlen; i>0; i--) if (nsec[i-1]) break;
 
             ptr = putDomainNameAsLabels(msg, ptr, limit, rr->name);
-            if (!ptr) { LogInfo("putRData: Can't put name, Length %d, record %##s", limit - save, rr->name->c); return(mDNSNULL); }
+            if (!ptr)
+            {
+                goto mdns_nsec_exit;
+            }
             if (i)                          // Only put a block if at least one type exists for this name
             {
-                if (ptr + 2 + i > limit) { LogInfo("putRData: Can't put window, Length %d, i %d, record %##s", limit - ptr, i, rr->name->c); return(mDNSNULL); }
+                if (ptr + 2 + i > limit)
+                {
+                    ptr = mDNSNULL;
+                    goto mdns_nsec_exit;
+                }
                 *ptr++ = 0;
                 *ptr++ = (mDNSu8)i;
                 for (j=0; j<i; j++) *ptr++ = nsec[j];
+            }
+        mdns_nsec_exit:
+            if (!ptr)
+            {
+                LogRedact(MDNS_LOG_CATEGORY_MDNS, MDNS_LOG_DEBUG,
+                    "The mDNS message does not have enough space for the NSEC record, will add it to the next message (This is not an error message) -- "
+                    "remaining space: %ld, NSEC name: " PRI_DM_NAME, limit - save, DM_NAME_PARAM(rr->name));
             }
             return ptr;
         }
@@ -2417,10 +3021,7 @@ mDNSexport mDNSu8 *putUpdateLeaseWithLimit(DNSMessage *msg, mDNSu8 *ptr, mDNSu32
 }
 
 // ***************************************************************************
-#if COMPILER_LIKES_PRAGMA_MARK
-#pragma mark -
-#pragma mark - DNS Message Parsing Functions
-#endif
+// MARK: - DNS Message Parsing Functions
 
 mDNSexport mDNSu32 DomainNameHashValue(const domainname *const name)
 {
@@ -2439,24 +3040,21 @@ mDNSexport mDNSu32 DomainNameHashValue(const domainname *const name)
 
 mDNSexport void SetNewRData(ResourceRecord *const rr, RData *NewRData, mDNSu16 rdlength)
 {
-    domainname *target;
     if (NewRData)
     {
         rr->rdata    = NewRData;
         rr->rdlength = rdlength;
     }
-    // Must not try to get target pointer until after updating rr->rdata
-    target = GetRRDomainNameTarget(rr);
     rr->rdlength   = GetRDLength(rr, mDNSfalse);
     rr->rdestimate = GetRDLength(rr, mDNStrue);
-    rr->rdatahash  = target ? DomainNameHashValue(target) : RDataHashValue(rr);
+    rr->rdatahash  = RDataHashValue(rr);
 }
 
 mDNSexport const mDNSu8 *skipDomainName(const DNSMessage *const msg, const mDNSu8 *ptr, const mDNSu8 *const end)
 {
     mDNSu16 total = 0;
 
-    if (ptr < (mDNSu8*)msg || ptr >= end)
+    if (ptr < (const mDNSu8*)msg || ptr >= end)
     { debugf("skipDomainName: Illegal ptr not within packet boundaries"); return(mDNSNULL); }
 
     while (1)                       // Read sequence of labels
@@ -2475,7 +3073,11 @@ mDNSexport const mDNSu8 *skipDomainName(const DNSMessage *const msg, const mDNSu
 
         case 0x40:  debugf("skipDomainName: Extended EDNS0 label types 0x%X not supported", len); return(mDNSNULL);
         case 0x80:  debugf("skipDomainName: Illegal label length 0x%X", len); return(mDNSNULL);
-        case 0xC0:  return(ptr+1);
+        case 0xC0:  if (ptr + 1 > end)                          // Skip the two-byte name compression pointer.
+            { debugf("skipDomainName: Malformed compression pointer (overruns packet end)"); return(mDNSNULL); }
+            return(ptr + 1);
+        default:
+            break;
         }
     }
 }
@@ -2488,7 +3090,7 @@ mDNSexport const mDNSu8 *getDomainName(const DNSMessage *const msg, const mDNSu8
     mDNSu8       *np = name->c;                         // Name pointer
     const mDNSu8 *const limit = np + MAX_DOMAIN_NAME;   // Limit so we don't overrun buffer
 
-    if (ptr < (mDNSu8*)msg || ptr >= end)
+    if (ptr < (const mDNSu8*)msg || ptr >= end)
     { debugf("getDomainName: Illegal ptr not within packet boundaries"); return(mDNSNULL); }
 
     *np = 0;                        // Tentatively place the root label here (may be overwritten if we have more labels)
@@ -2520,11 +3122,14 @@ mDNSexport const mDNSu8 *getDomainName(const DNSMessage *const msg, const mDNSu8
             { debugf("getDomainName: Malformed compression label (overruns packet end)"); return(mDNSNULL); }
             offset = (mDNSu16)((((mDNSu16)(len & 0x3F)) << 8) | *ptr++);
             if (!nextbyte) nextbyte = ptr;              // Record where we got to before we started following pointers
-            ptr = (mDNSu8 *)msg + offset;
-            if (ptr < (mDNSu8*)msg || ptr >= end)
+            ptr = (const mDNSu8 *)msg + offset;
+            if (ptr < (const mDNSu8*)msg || ptr >= end)
             { debugf("getDomainName: Illegal compression pointer not within packet boundaries"); return(mDNSNULL); }
             if (*ptr & 0xC0)
             { debugf("getDomainName: Compression pointer must point to real label"); return(mDNSNULL); }
+            break;
+
+        default:
             break;
         }
     }
@@ -2549,7 +3154,7 @@ mDNSexport const mDNSu8 *skipResourceRecord(const DNSMessage *msg, const mDNSu8 
 }
 
 // Sanity check whether the NSEC/NSEC3 bitmap is good
-mDNSlocal mDNSu8 *SanityCheckBitMap(const mDNSu8 *bmap, const mDNSu8 *end, int len)
+mDNSlocal const mDNSu8 *SanityCheckBitMap(const mDNSu8 *bmap, const mDNSu8 *end, int len)
 {
     int win, wlen;
 
@@ -2578,7 +3183,7 @@ mDNSlocal mDNSu8 *SanityCheckBitMap(const mDNSu8 *bmap, const mDNSu8 *end, int l
         bmap += wlen;
         len -= wlen;
     }
-    return (mDNSu8 *)bmap;
+    return (const mDNSu8 *)bmap;
 }
 
 mDNSlocal mDNSBool AssignDomainNameWithLimit(domainname *const dst, const domainname *src, const mDNSu8 *const end)
@@ -2635,7 +3240,7 @@ mDNSexport mDNSBool SetRData(const DNSMessage *const msg, const mDNSu8 *ptr, con
         }
         else
         {
-            if (!AssignDomainNameWithLimit(&rdb->name, (domainname *)ptr, end))
+            if (!AssignDomainNameWithLimit(&rdb->name, (const domainname *)ptr, end))
             {
                 goto fail;
             }
@@ -2655,7 +3260,7 @@ mDNSexport mDNSBool SetRData(const DNSMessage *const msg, const mDNSu8 *ptr, con
         }
         else
         {
-            if (!AssignDomainNameWithLimit(&rdb->soa.mname, (domainname *)ptr, end))
+            if (!AssignDomainNameWithLimit(&rdb->soa.mname, (const domainname *)ptr, end))
             {
                 goto fail;
             }
@@ -2672,7 +3277,7 @@ mDNSexport mDNSBool SetRData(const DNSMessage *const msg, const mDNSu8 *ptr, con
         }
         else
         {
-            if (!AssignDomainNameWithLimit(&rdb->soa.rname, (domainname *)ptr, end))
+            if (!AssignDomainNameWithLimit(&rdb->soa.rname, (const domainname *)ptr, end))
             {
                 goto fail;
             }
@@ -2758,7 +3363,7 @@ mDNSexport mDNSBool SetRData(const DNSMessage *const msg, const mDNSu8 *ptr, con
         }
         else
         {
-            if (!AssignDomainNameWithLimit(&rdb->mx.exchange, (domainname *)ptr, end))
+            if (!AssignDomainNameWithLimit(&rdb->mx.exchange, (const domainname *)ptr, end))
             {
                 goto fail;
             }
@@ -2780,7 +3385,7 @@ mDNSexport mDNSBool SetRData(const DNSMessage *const msg, const mDNSu8 *ptr, con
         }
         else
         {
-            if (!AssignDomainNameWithLimit(&rdb->rp.mbox, (domainname *)ptr, end))
+            if (!AssignDomainNameWithLimit(&rdb->rp.mbox, (const domainname *)ptr, end))
             {
                 goto fail;
             }
@@ -2797,7 +3402,7 @@ mDNSexport mDNSBool SetRData(const DNSMessage *const msg, const mDNSu8 *ptr, con
         }
         else
         {
-            if (!AssignDomainNameWithLimit(&rdb->rp.txt, (domainname *)ptr, end))
+            if (!AssignDomainNameWithLimit(&rdb->rp.txt, (const domainname *)ptr, end))
             {
                 goto fail;
             }
@@ -2822,7 +3427,7 @@ mDNSexport mDNSBool SetRData(const DNSMessage *const msg, const mDNSu8 *ptr, con
         }
         else
         {
-            if (!AssignDomainNameWithLimit(&rdb->px.map822, (domainname *)ptr, end))
+            if (!AssignDomainNameWithLimit(&rdb->px.map822, (const domainname *)ptr, end))
             {
                 goto fail;
             }
@@ -2839,7 +3444,7 @@ mDNSexport mDNSBool SetRData(const DNSMessage *const msg, const mDNSu8 *ptr, con
         }
         else
         {
-            if (!AssignDomainNameWithLimit(&rdb->px.mapx400, (domainname *)ptr, end))
+            if (!AssignDomainNameWithLimit(&rdb->px.mapx400, (const domainname *)ptr, end))
             {
                 goto fail;
             }
@@ -2873,7 +3478,7 @@ mDNSexport mDNSBool SetRData(const DNSMessage *const msg, const mDNSu8 *ptr, con
         }
         else
         {
-            if (!AssignDomainNameWithLimit(&rdb->srv.target, (domainname *)ptr, end))
+            if (!AssignDomainNameWithLimit(&rdb->srv.target, (const domainname *)ptr, end))
             {
                 goto fail;
             }
@@ -2890,6 +3495,7 @@ mDNSexport mDNSBool SetRData(const DNSMessage *const msg, const mDNSu8 *ptr, con
     {
         int savelen, len;
         domainname name;
+        mDNSu32 namelen;
         const mDNSu8 *orig = ptr;
 
         // Make sure the data is parseable and within the limits.
@@ -2937,14 +3543,16 @@ mDNSexport mDNSBool SetRData(const DNSMessage *const msg, const mDNSu8 *ptr, con
         if (msg)
         {
             ptr = getDomainName(msg, ptr, end, &name);
+            namelen = DomainNameLength(&name);
         }
         else
         {
-            if (!AssignDomainNameWithLimit(&name, (domainname *)ptr, end))
+            if (!AssignDomainNameWithLimit(&name, (const domainname *)ptr, end))
             {
                 goto fail;
             }
-            ptr += DomainNameLength(&name);
+            namelen = DomainNameLength(&name);
+            ptr += namelen;
         }
         if (ptr != end)
         {
@@ -2952,7 +3560,7 @@ mDNSexport mDNSBool SetRData(const DNSMessage *const msg, const mDNSu8 *ptr, con
             goto fail;
         }
 
-        rr->rdlength = savelen + DomainNameLength(&name);
+        rr->rdlength = savelen + namelen;
         // The uncompressed size should not exceed the limits
         if (rr->rdlength > MaximumRDSize)
         {
@@ -2961,7 +3569,7 @@ mDNSexport mDNSBool SetRData(const DNSMessage *const msg, const mDNSu8 *ptr, con
             goto fail;
         }
         mDNSPlatformMemCopy(rdb->data, orig, savelen);
-        AssignDomainName((domainname *)(rdb->data + savelen), &name);
+        mDNSPlatformMemCopy(rdb->data + savelen, name.c, namelen);
         break;
     }
     case kDNSType_OPT:  {
@@ -3033,6 +3641,17 @@ mDNSexport mDNSBool SetRData(const DNSMessage *const msg, const mDNSu8 *ptr, con
                     opt++;
                 }
                 break;
+            case kDNSOpt_TSR:
+                if (opt->optlen == DNSOpt_TSRData_Space - 4)
+                {
+                    opt->u.tsr.timeStamp    = (mDNSs32) ((mDNSu32)ptr[0] << 24 | (mDNSu32)ptr[1] << 16 | (mDNSu32)ptr[2] << 8 | ptr[3]);
+                    opt->u.tsr.hostkeyHash  = (mDNSu32) ((mDNSu32)ptr[4] << 24 | (mDNSu32)ptr[5] << 16 | (mDNSu32)ptr[6] << 8 | ptr[7]);
+                    opt->u.tsr.recIndex     = (mDNSu16) ((mDNSu16)ptr[8] << 8 | ptr[9]);
+                    opt++;
+                }
+                break;
+            default:
+                break;
             }
             ptr += currentopt->optlen;
         }
@@ -3054,7 +3673,7 @@ mDNSexport mDNSBool SetRData(const DNSMessage *const msg, const mDNSu8 *ptr, con
         }
         else
         {
-            if (!AssignDomainNameWithLimit(&name, (domainname *)ptr, end))
+            if (!AssignDomainNameWithLimit(&name, (const domainname *)ptr, end))
             {
                 goto fail;
             }
@@ -3095,7 +3714,7 @@ mDNSexport mDNSBool SetRData(const DNSMessage *const msg, const mDNSu8 *ptr, con
                     "bmaplen %d, name %##s", rdlength, rr->rdlength, name.c);
             goto fail;
         }
-        AssignDomainName((domainname *)rdb->data, &name);
+        AssignDomainName(&rdb->name, &name);
         mDNSPlatformMemCopy(rdb->data + dlen, bmap, bmaplen);
         break;
     }
@@ -3113,7 +3732,7 @@ mDNSexport mDNSBool SetRData(const DNSMessage *const msg, const mDNSu8 *ptr, con
         }
         else
         {
-            if (!AssignDomainNameWithLimit(&name, (domainname *)ptr, end))
+            if (!AssignDomainNameWithLimit(&name, (const domainname *)ptr, end))
             {
                 goto fail;
             }
@@ -3133,8 +3752,13 @@ mDNSexport mDNSBool SetRData(const DNSMessage *const msg, const mDNSu8 *ptr, con
                     "bmaplen %d, name %##s", rdlength, rr->rdlength, name.c);
             goto fail;
         }
-        AssignDomainName((domainname *)rdb->data, &name);
+        AssignDomainName(&rdb->name, &name);
         mDNSPlatformMemCopy(rdb->data + dlen, ptr, rlen);
+        break;
+    }
+    case kDNSType_TSR:
+    {
+        rdb->tsr_value  = (mDNSs32) ((mDNSu32)ptr[0] << 24 | (mDNSu32)ptr[1] << 16 | (mDNSu32)ptr[2] << 8 | ptr[3]);
         break;
     }
     default:
@@ -3171,20 +3795,13 @@ mDNSexport const mDNSu8 *GetLargeResourceRecord(mDNS *const m, const DNSMessage 
     rr->TimeRcvd          = m ? m->timenow : 0;
     rr->DelayDelivery     = 0;
     rr->NextRequiredQuery = m ? m->timenow : 0;     // Will be updated to the real value when we call SetNextCacheCheckTimeForRecord()
-#if MDNSRESPONDER_SUPPORTS(APPLE, CACHE_ANALYTICS)
-    rr->LastCachedAnswerTime = 0;
-#endif
     rr->CRActiveQuestion  = mDNSNULL;
     rr->UnansweredQueries = 0;
     rr->LastUnansweredTime= 0;
     rr->NextInCFList      = mDNSNULL;
 
     rr->resrec.InterfaceID       = InterfaceID;
-#if MDNSRESPONDER_SUPPORTS(APPLE, QUERIER)
-    mdns_forget(&rr->resrec.dnsservice);
-#else
     rr->resrec.rDNSServer = mDNSNULL;
-#endif
 
     ptr = getDomainName(msg, ptr, end, &largecr->namestorage);      // Will bail out correctly if ptr is NULL
     if (!ptr) { debugf("GetLargeResourceRecord: Malformed RR name"); return(mDNSNULL); }
@@ -3353,11 +3970,11 @@ mDNSexport mDNSBool GetPktLease(mDNS *const m, const DNSMessage *const msg, cons
                 if (o->opt == kDNSOpt_Lease)
                 {
                     *lease = o->u.updatelease;
-                    m->rec.r.resrec.RecordType = 0;     // Clear RecordType to show we're not still using it
+                    mDNSCoreResetRecord(m);
                     return mDNStrue;
                 }
         }
-        m->rec.r.resrec.RecordType = 0;     // Clear RecordType to show we're not still using it
+        mDNSCoreResetRecord(m);
     }
     return mDNSfalse;
 }
@@ -3402,14 +4019,6 @@ mDNSexport void mDNS_snprintf_add(char **ptr, const char *lim, const char *fmt, 
 }
 
 #define DNSTypeString(X) (((X) == kDNSType_A) ? "A" : DNSTypeName(X))
-
-#define ReadField16(PTR) ((mDNSu16)((((mDNSu16)((mDNSu8 *)(PTR))[0]) << 8) | ((mDNSu16)((mDNSu8 *)(PTR))[1])))
-#define ReadField32(PTR) \
-    ((mDNSu32)( \
-        (((mDNSu32)((mDNSu8 *)(PTR))[0]) << 24) | \
-        (((mDNSu32)((mDNSu8 *)(PTR))[1]) << 16) | \
-        (((mDNSu32)((mDNSu8 *)(PTR))[2]) <<  8) | \
-         ((mDNSu32)((mDNSu8 *)(PTR))[3])))
 
 mDNSlocal void DNSMessageDumpToLog(const DNSMessage *const msg, const mDNSu8 *const end)
 {
@@ -3535,7 +4144,7 @@ mDNSlocal void DNSMessageDumpToLog(const DNSMessage *const msg, const mDNSu8 *co
         ptr = rdata + rdlength;
     }
 
-    LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_INFO,
+    LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT,
         "[Q%u] DNS " PUB_S PUB_S " (%lu) (flags %02X%02X) RCODE: " PUB_S " (%d)" PUB_S PUB_S PUB_S PUB_S PUB_S PUB_S ":"
         PRI_S " %u/%u/%u " PRI_S,
         mDNSVal16(msg->h.id),
@@ -3557,6 +4166,732 @@ exit:
     return;
 }
 
+mDNSlocal mDNSBool DNSMessageIsResponse(const DNSMessage *const msg)
+{
+    return ((msg->h.flags.b[0] & kDNSFlag0_QR_Mask) == kDNSFlag0_QR_Response);
+}
+
+mDNSlocal mDNSBool DNSMessageIsQuery(const DNSMessage *const msg)
+{
+    return !DNSMessageIsResponse(msg);
+}
+
+// This function calculates and checks the hash value of the current DNS message if it matches a previous one already.
+mDNSlocal void DumpMDNSPacket_CalculateAndCheckIfMsgAppearsBefore(const DNSMessage *const msg, const mDNSu8 *const end,
+    const mDNSAddr *const srcaddr, const mDNSIPPort srcport, const mDNSAddr *const dstaddr, const mDNSIPPort dstport,
+    const mDNSu32 ifIndex, mDNSu32 *const outMsgHash, mDNSBool *const outMsgHashSame,
+    mDNSu32 *const outCompleteHash, mDNSBool *const outCompleteHashSame)
+{
+    // We calculate two hash values with different hash algorithms to avoid having collisions frequently.
+    const mDNSu32 msgLen = sizeof(DNSMessageHeader) + (mDNSu32)(end - msg->data);
+    const mDNSu32 msgHash = mDNS_NonCryptoHash(mDNSNonCryptoHash_FNV1a, msg->h.id.b, msgLen);
+    const mDNSu32 msg2ndHash = mDNS_NonCryptoHash(mDNSNonCryptoHash_SDBM, msg->h.id.b, msgLen);
+    mdns_assign(outMsgHash, msgHash);
+
+    mDNSu32 completeHash = msgHash;
+    mDNSu32 complete2ndHash = msg2ndHash;
+    if (srcaddr != mDNSNULL)
+    {
+        const mDNSu8 *const bytes = srcaddr->ip.v4.b;
+        const mDNSu32 len = sizeof(srcaddr->ip.v4.b);
+
+        completeHash = mDNS_NonCryptoHashUpdateBytes(mDNSNonCryptoHash_FNV1a, completeHash, bytes, len);
+        completeHash = mDNS_NonCryptoHashUpdateBytes(mDNSNonCryptoHash_FNV1a, completeHash, srcport.b,
+            sizeof(srcport.b));
+
+        complete2ndHash = mDNS_NonCryptoHashUpdateBytes(mDNSNonCryptoHash_SDBM, complete2ndHash, bytes, len);
+        complete2ndHash = mDNS_NonCryptoHashUpdateBytes(mDNSNonCryptoHash_SDBM, complete2ndHash, srcport.b,
+            sizeof(srcport.b));
+    }
+    if (dstaddr != mDNSNULL)
+    {
+        const mDNSu8 *const bytes = dstaddr->ip.v4.b;
+        const mDNSu32 len = sizeof(dstaddr->ip.v4.b);
+
+        completeHash = mDNS_NonCryptoHashUpdateBytes(mDNSNonCryptoHash_FNV1a, completeHash, bytes, len);
+        completeHash = mDNS_NonCryptoHashUpdateBytes(mDNSNonCryptoHash_FNV1a, completeHash, dstport.b,
+            sizeof(dstport.b));
+
+        complete2ndHash = mDNS_NonCryptoHashUpdateBytes(mDNSNonCryptoHash_SDBM, complete2ndHash, bytes, len);
+        complete2ndHash = mDNS_NonCryptoHashUpdateBytes(mDNSNonCryptoHash_SDBM, complete2ndHash, dstport.b,
+            sizeof(dstport.b));
+    }
+
+    mDNSu8 ifIndexBytes[4];
+    putVal32(ifIndexBytes, ifIndex);
+    completeHash = mDNS_NonCryptoHashUpdateBytes(mDNSNonCryptoHash_FNV1a, completeHash, ifIndexBytes,
+        sizeof(ifIndexBytes));
+    complete2ndHash = mDNS_NonCryptoHashUpdateBytes(mDNSNonCryptoHash_SDBM, complete2ndHash, ifIndexBytes,
+        sizeof(ifIndexBytes));
+    mdns_assign(outCompleteHash, completeHash);
+
+#define NUM_OF_SAVED_HASH_COUNT 20
+    mDNSu32 i;
+    mDNSu32 count;
+
+    static mDNSu32 previousMsgHashes[NUM_OF_SAVED_HASH_COUNT] = {0};
+    static mDNSu32 previousMsg2ndHashes[NUM_OF_SAVED_HASH_COUNT] = {0};
+    static mDNSu32 nextMsgHashSlot = 0;
+    static mDNSu32 nextMsgHashUninitializedSlot = 0;
+    mdns_compile_time_check_local(mdns_countof(previousMsgHashes) == mdns_countof(previousMsg2ndHashes));
+
+    mDNSBool msgHashSame = mDNSfalse;
+    count = Min(mdns_countof(previousMsgHashes), nextMsgHashUninitializedSlot);
+    for (i = 0; i < count; i++)
+    {
+        if (previousMsgHashes[i] == msgHash && previousMsg2ndHashes[i] == msg2ndHash)
+        {
+            msgHashSame = mDNStrue;
+            break;
+        }
+    }
+    if (!msgHashSame)
+    {
+        previousMsgHashes[nextMsgHashSlot] = msgHash;
+        previousMsg2ndHashes[nextMsgHashSlot] = msg2ndHash;
+        nextMsgHashSlot++;
+        nextMsgHashSlot %= mdns_countof(previousMsgHashes);
+        if (nextMsgHashUninitializedSlot < mdns_countof(previousMsgHashes))
+        {
+            nextMsgHashUninitializedSlot++;
+        }
+    }
+    mdns_assign(outMsgHashSame, msgHashSame);
+
+    static mDNSu32 previousCompleteHashes[NUM_OF_SAVED_HASH_COUNT] = {0};
+    static mDNSu32 previousComplete2ndHashes[NUM_OF_SAVED_HASH_COUNT] = {0};
+    static mDNSu32 nextCompleteHashSlot = 0;
+    static mDNSu32 nextCompleteHashUninitializedSlot = 0;
+    mdns_compile_time_check_local(mdns_countof(previousCompleteHashes) == mdns_countof(previousComplete2ndHashes));
+
+    mDNSBool completeHashSame = mDNSfalse;
+    count = Min(mdns_countof(previousCompleteHashes), nextCompleteHashUninitializedSlot);
+    for (i = 0; i < count; i++)
+    {
+        if (previousCompleteHashes[i] == completeHash && previousComplete2ndHashes[i] == complete2ndHash)
+        {
+            completeHashSame = mDNStrue;
+            break;
+        }
+    }
+    if (!completeHashSame)
+    {
+        previousCompleteHashes[nextCompleteHashSlot] = completeHash;
+        previousComplete2ndHashes[nextCompleteHashSlot] = complete2ndHash;
+        nextCompleteHashSlot++;
+        nextCompleteHashSlot %= mdns_countof(previousCompleteHashes);
+        if (nextCompleteHashUninitializedSlot < mdns_countof(previousCompleteHashes))
+        {
+            nextCompleteHashUninitializedSlot++;
+        }
+    }
+    mdns_assign(outCompleteHashSame, completeHashSame);
+}
+
+mDNSlocal mDNSBool DumpMDNSPacket_GetNameHashTypeClass(const DNSMessage *const msg, const mDNSu8 *ptr,
+    const mDNSu8 *const end, mDNSu32 *const outNameHash, mDNSu16 *const outType, mDNSu16 *const outClass)
+{
+    mDNSBool found;
+    domainname name;
+
+    mdns_clang_static_analyzer_zero_mem(name.c, 1);
+    ptr = getDomainName(msg, ptr, end, &name);
+    mdns_require_action_quiet(ptr, exit, found = mDNSfalse);
+
+    const mDNSu32 nameHash = mDNS_DomainNameFNV1aHash(&name);
+
+    mdns_require_action_quiet(ptr + 4 <= end, exit, found = mDNSfalse);
+    const mDNSu16 type = ReadField16(&ptr[0]);
+    mDNSu16 class = ReadField16(&ptr[2]);
+
+    const mDNSBool isMDNS = mDNSOpaque16IsZero(msg->h.id);
+    if (isMDNS)
+    {
+        class &= kDNSClass_Mask;
+    }
+
+    mdns_assign(outNameHash, nameHash);
+    mdns_assign(outType, type);
+    mdns_assign(outClass, class);
+    found = mDNStrue;
+
+exit:
+    return found;
+}
+
+// Each name hash/type pair contains 4-byte uint32_t hash value and 2-byte uint16_t type value, in network byte order.
+#define DumpMDNSPacket_PairLen (sizeof(mDNSu32) + sizeof(mDNSu16))
+// Currently, we only log the first 10 pairs.
+#define DumpMDNSPacket_MaxPairCount 10
+// The buffer size to hold the bytes.
+#define DumpMDNSPacket_MaxBytesLen (DumpMDNSPacket_PairLen * DumpMDNSPacket_MaxPairCount)
+
+mDNSlocal mStatus DumpMDNSPacket_GetNameHashTypeArray(const DNSMessage *const msg, const mDNSu8 *const end,
+    mDNSu8 *const inOutNameHashTypeArray, const mDNSu32 maxByteCount, mDNSu32 *const outByteCount)
+{
+    mStatus err;
+    const mDNSu8 *ptr_to_read;
+    mDNSu8 *ptr_to_write = inOutNameHashTypeArray;
+    mDNSu32 pairCount = 0;
+    const mDNSu32 maxPairCount = maxByteCount / DumpMDNSPacket_PairLen;
+
+    const DNSMessageHeader *const hdr = &msg->h;
+
+    ptr_to_read = (const mDNSu8 *)msg->data;
+    for (mDNSu32 i = 0; i < hdr->numQuestions && pairCount < maxPairCount; i++, pairCount++)
+    {
+        mDNSu32 qnameHash;
+        mDNSu16 type;
+        const mDNSBool found =  DumpMDNSPacket_GetNameHashTypeClass(msg, ptr_to_read, end, &qnameHash, &type, mDNSNULL);
+        mdns_require_action_quiet(found, exit, err = mStatus_Invalid);
+
+        ptr_to_write = putVal32(ptr_to_write, qnameHash);
+        ptr_to_write = putVal16(ptr_to_write, type);
+
+        ptr_to_read = skipQuestion(msg, ptr_to_read, end);
+        mdns_require_action_quiet(ptr_to_read, exit, err = mStatus_Invalid);
+    }
+
+    for (mDNSu32 i = 0; i < hdr->numAnswers && pairCount < maxPairCount; i++, pairCount++)
+    {
+        mDNSu32 nameHash;
+        mDNSu16 type;
+        const mDNSBool found =  DumpMDNSPacket_GetNameHashTypeClass(msg, ptr_to_read, end, &nameHash, &type, mDNSNULL);
+        mdns_require_action_quiet(found, exit, err = mStatus_Invalid);
+
+        ptr_to_write = putVal32(ptr_to_write, nameHash);
+        ptr_to_write = putVal16(ptr_to_write, type);
+
+        ptr_to_read = skipResourceRecord(msg, ptr_to_read, end);
+        mdns_require_action_quiet(ptr_to_read, exit, err = mStatus_Invalid);
+    }
+
+    for (mDNSu32 i = 0; i < hdr->numAuthorities && pairCount < maxPairCount; i++, pairCount++)
+    {
+        mDNSu32 nameHash;
+        mDNSu16 type;
+        const mDNSBool found =  DumpMDNSPacket_GetNameHashTypeClass(msg, ptr_to_read, end, &nameHash, &type, mDNSNULL);
+        mdns_require_action_quiet(found, exit, err = mStatus_Invalid);
+
+        ptr_to_write = putVal32(ptr_to_write, nameHash);
+        ptr_to_write = putVal16(ptr_to_write, type);
+
+        ptr_to_read = skipResourceRecord(msg, ptr_to_read, end);
+        mdns_require_action_quiet(ptr_to_read, exit, err = mStatus_Invalid);
+    }
+
+    for (mDNSu32 i = 0; i < hdr->numAdditionals && pairCount < maxPairCount; i++, pairCount++)
+    {
+        mDNSu32 nameHash;
+        mDNSu16 type;
+        const mDNSBool found =  DumpMDNSPacket_GetNameHashTypeClass(msg, ptr_to_read, end, &nameHash, &type, mDNSNULL);
+        mdns_require_action_quiet(found, exit, err = mStatus_Invalid);
+
+        ptr_to_write = putVal32(ptr_to_write, nameHash);
+        ptr_to_write = putVal16(ptr_to_write, type);
+
+        ptr_to_read = skipResourceRecord(msg, ptr_to_read, end);
+        mdns_require_action_quiet(ptr_to_read, exit, err = mStatus_Invalid);
+    }
+
+    err = mStatus_NoError;
+exit:
+    mdns_assign(outByteCount, pairCount * DumpMDNSPacket_PairLen);
+    return err;
+}
+
+mDNSlocal void DumpMDNSPacket(const mDNSBool sent, const DNSMessage *const msg, const mDNSu8 *const end,
+    const mDNSAddr *const srcaddr, const mDNSIPPort srcport, const mDNSAddr *const dstaddr, const mDNSIPPort dstport,
+    const mDNSu32 ifIndex, const char *const ifName)
+{
+    const mDNSu32 msgLen = sizeof(DNSMessageHeader) + (mDNSu32)(end - msg->data);
+    const mDNSBool query = DNSMessageIsQuery(msg);
+
+    const mDNSBool unicastAssisted = (dstaddr && !mDNSAddrIsDNSMulticast(dstaddr) &&
+        mDNSSameIPPort(dstport, MulticastDNSPort));
+
+    mDNSu32 msgHash;            // Hash of the DNS message.
+    mDNSBool sameMsg;           // If the hash matches a previous DNS message.
+    mDNSu32 completeMsgHash;    // Hash of the DNS message, source address/port, destination address/port.
+    mDNSBool sameCompleteMsg;   // If the hash matches a previous DNS message that is sent from the same source host to
+                                // the same destination host.
+    DumpMDNSPacket_CalculateAndCheckIfMsgAppearsBefore(msg, end, srcaddr, srcport, dstaddr, dstport, ifIndex, &msgHash,
+        &sameMsg, &completeMsgHash, &sameCompleteMsg);
+
+    // The header fields are already in host byte order.
+    DNSMessageHeader hdr = msg->h;
+
+    // Check if it is IPv6 or IPv4 message.
+    mDNSBool ipv6Msg = mDNSfalse;
+    if (srcaddr && srcaddr->type == mDNSAddrType_IPv6)
+    {
+        ipv6Msg = mDNStrue;
+    }
+    else if (dstaddr && dstaddr->type == mDNSAddrType_IPv6)
+    {
+        ipv6Msg = mDNStrue;
+    }
+
+
+    // Get the (Name hash, Type) bytes array from the DNS message, where name is converted to a 4-byte hash value
+    // type is converted to a 2-byte value.
+    mDNSu8 nameHashTypeBytes[DumpMDNSPacket_MaxBytesLen];
+    mDNSu32 nameHashTypeBytesLen;
+    if (!sameMsg)
+    {
+        // Only calculate the name hash type bytes when we have not seen this message recently.
+        DumpMDNSPacket_GetNameHashTypeArray(msg, end, nameHashTypeBytes, sizeof(nameHashTypeBytes),
+            &nameHashTypeBytesLen);
+    }
+    else
+    {
+        nameHashTypeBytesLen = 0;
+    }
+
+    // Note:
+    // 1. There are two hash values printed for the message logging in `[Q(%x, %x)]`.
+    //    a) The first value is the FNV-1a hash of the entire DNS message, the first value can be used to easily
+    //       identify the same DNS message quickly.
+    //    b) The second value is the FNV-1a hash of the entire DNS message, plus source address, source port,
+    //       destination address, destination port and interface index. This value can be used to easily identify
+    //       repetitive message transmission.
+    //    c) The two hash values above are also used to avoid unnecessary duplicate logs by checking the hash values of
+    //       the recent DNS message (currently recent means recent 20 messages).
+    //    d) We use two separate hash algorithms to check if the message has occurred recently, but we only print
+    //       FNV-1a hash values.
+    // 2. For all "Send" events, we do not log destination address because it is always the corresponding multicast
+    //    address, there is no need to log them over and over again.
+    // 3. We print "query", "response" according to the type of the DNS message.
+    // 4. If we have not seen the DNS message before, the message header, the record count section will be printed. Also
+    //    the first 10 "(name hash, type)" pairs will be printed to provide more context.
+    // 5. For the "Receive" event, we log source address so that we know where the query or response comes from.
+
+
+    if (unicastAssisted) // unicast DNS
+    {
+        if (ipv6Msg)    // IPv6
+        {
+            if (sent)   // Send
+            {
+                if (query)  // Query
+                {
+                    if (sameCompleteMsg)
+                    {
+                        LogRedact(MDNS_LOG_CATEGORY_MDNS, MDNS_LOG_DEFAULT,
+                            "[Q(%x, %x)] Sent a previous IPv6 mDNS query over unicast", msgHash, completeMsgHash);
+                    }
+                    else if (sameMsg)
+                    {
+                        LogRedact(MDNS_LOG_CATEGORY_MDNS, MDNS_LOG_DEFAULT,
+                            "[Q(%x, %x)] Sent a previous IPv6 mDNS query to " PRI_IP_ADDR " over unicast via " PUB_S
+                            "/%u", msgHash, completeMsgHash, dstaddr, ifName, ifIndex);
+                    }
+                    else
+                    {
+                        LogRedact(MDNS_LOG_CATEGORY_MDNS, MDNS_LOG_DEFAULT,
+                            "[Q(%x, %x)] Sent %u-byte IPv6 mDNS query to " PRI_IP_ADDR " over unicast via " PUB_S "/%u "
+                            "-- " DNS_MSG_ID_FLAGS ", counts: " DNS_MSG_COUNTS " " MDNS_NAME_HASH_TYPE_BYTES, msgHash,
+                            completeMsgHash, msgLen, dstaddr,  ifName, ifIndex, DNS_MSG_ID_FLAGS_PARAM(hdr, IDFlags),
+                            DNS_MSG_COUNTS_PARAM(hdr, counts),
+                            MDNS_NAME_HASH_TYPE_BYTES_PARAM(nameHashTypeBytes, nameHashTypeBytesLen));
+                    }
+                }
+                else        // Response
+                {
+                    if (sameCompleteMsg)
+                    {
+                        LogRedact(MDNS_LOG_CATEGORY_MDNS, MDNS_LOG_DEFAULT,
+                            "[A(%x, %x)] Sent a previous IPv6 mDNS response over unicast", msgHash, completeMsgHash);
+                    }
+                    else if (sameMsg)
+                    {
+                        LogRedact(MDNS_LOG_CATEGORY_MDNS, MDNS_LOG_DEFAULT,
+                            "[A(%x, %x)] Sent a previous IPv6 mDNS response to " PRI_IP_ADDR " over unicast via " PUB_S
+                            "/%u", msgHash, completeMsgHash, dstaddr, ifName, ifIndex);
+                    }
+                    else
+                    {
+                        LogRedact(MDNS_LOG_CATEGORY_MDNS, MDNS_LOG_DEFAULT,
+                            "[A(%x, %x)] Sent %u-byte IPv6 mDNS response to " PRI_IP_ADDR " over unicast via " PUB_S
+                            "/%u -- " DNS_MSG_ID_FLAGS ", counts: " DNS_MSG_COUNTS " " MDNS_NAME_HASH_TYPE_BYTES,
+                            msgHash, completeMsgHash, msgLen, dstaddr, ifName, ifIndex,
+                            DNS_MSG_ID_FLAGS_PARAM(hdr, IDFlags), DNS_MSG_COUNTS_PARAM(hdr, counts),
+                            MDNS_NAME_HASH_TYPE_BYTES_PARAM(nameHashTypeBytes, nameHashTypeBytesLen));
+                    }
+                }
+            }
+            else        // Receive
+            {
+                if (query)  // Query
+                {
+                    if (sameCompleteMsg)
+                    {
+                        LogRedact(MDNS_LOG_CATEGORY_MDNS, MDNS_LOG_DEFAULT,
+                            "[A(%x, %x)] Received a previous IPv6 mDNS query over unicast",
+                            msgHash, completeMsgHash);
+                    }
+                    else if (sameMsg)
+                    {
+                        LogRedact(MDNS_LOG_CATEGORY_MDNS, MDNS_LOG_DEFAULT,
+                            "[A(%x, %x)] Received a previous IPv6 mDNS query from " PRI_IP_ADDR " over unicast via "
+                            PUB_S "/%u", msgHash, completeMsgHash, srcaddr, ifName, ifIndex);
+                    }
+                    else
+                    {
+                        LogRedact(MDNS_LOG_CATEGORY_MDNS, MDNS_LOG_DEFAULT,
+                            "[A(%x, %x)] Received %u-byte IPv6 mDNS query from " PRI_IP_ADDR " over unicast via " PUB_S
+                            "/%u -- " DNS_MSG_ID_FLAGS ", counts: " DNS_MSG_COUNTS " " MDNS_NAME_HASH_TYPE_BYTES,
+                            msgHash, completeMsgHash, msgLen, srcaddr, ifName, ifIndex,
+                            DNS_MSG_ID_FLAGS_PARAM(hdr, IDFlags), DNS_MSG_COUNTS_PARAM(hdr, counts),
+                            MDNS_NAME_HASH_TYPE_BYTES_PARAM(nameHashTypeBytes, nameHashTypeBytesLen));
+                    }
+                }
+                else        // Response
+                {
+                    if (sameCompleteMsg)
+                    {
+                        LogRedact(MDNS_LOG_CATEGORY_MDNS, MDNS_LOG_DEFAULT,
+                            "[Q(%x, %x)] Received a previous IPv6 mDNS response over unicast",
+                            msgHash, completeMsgHash);
+                    }
+                    else if (sameMsg)
+                    {
+                        LogRedact(MDNS_LOG_CATEGORY_MDNS, MDNS_LOG_DEFAULT,
+                            "[Q(%x, %x)] Received a previous IPv6 mDNS response from " PRI_IP_ADDR " over unicast via "
+                            PUB_S "/%u", msgHash, completeMsgHash, srcaddr, ifName, ifIndex);
+                    }
+                    else
+                    {
+                        LogRedact(MDNS_LOG_CATEGORY_MDNS, MDNS_LOG_DEFAULT,
+                            "[Q(%x, %x)] Received %u-byte IPv6 mDNS response from " PRI_IP_ADDR " over unicast via "
+                            PUB_S "/%u -- " DNS_MSG_ID_FLAGS ", counts: " DNS_MSG_COUNTS " " MDNS_NAME_HASH_TYPE_BYTES,
+                            msgHash, completeMsgHash, msgLen, srcaddr, ifName, ifIndex,
+                            DNS_MSG_ID_FLAGS_PARAM(hdr, IDFlags), DNS_MSG_COUNTS_PARAM(hdr, counts),
+                            MDNS_NAME_HASH_TYPE_BYTES_PARAM(nameHashTypeBytes, nameHashTypeBytesLen));
+                    }
+                }
+            }
+        }
+        else            // IPv4
+        {
+            if (sent)   // Send
+            {
+                if (query)  // Query
+                {
+                    if (sameCompleteMsg)
+                    {
+                        LogRedact(MDNS_LOG_CATEGORY_MDNS, MDNS_LOG_DEFAULT,
+                            "[Q(%x, %x)] Sent a previous IPv4 mDNS query over unicast", msgHash, completeMsgHash);
+                    }
+                    else if (sameMsg)
+                    {
+                        LogRedact(MDNS_LOG_CATEGORY_MDNS, MDNS_LOG_DEFAULT,
+                            "[Q(%x, %x)] Sent a previous IPv4 mDNS query to " PRI_IP_ADDR " over unicast via " PUB_S
+                            "/%u", msgHash, completeMsgHash, dstaddr, ifName, ifIndex);
+                    }
+                    else
+                    {
+                        LogRedact(MDNS_LOG_CATEGORY_MDNS, MDNS_LOG_DEFAULT,
+                            "[Q(%x, %x)] Sent %u-byte IPv4 mDNS query to " PRI_IP_ADDR " over unicast via " PUB_S "/%u "
+                            "-- " DNS_MSG_ID_FLAGS ", counts: " DNS_MSG_COUNTS " " MDNS_NAME_HASH_TYPE_BYTES, msgHash,
+                            completeMsgHash, msgLen, dstaddr,  ifName, ifIndex, DNS_MSG_ID_FLAGS_PARAM(hdr, IDFlags),
+                            DNS_MSG_COUNTS_PARAM(hdr, counts),
+                            MDNS_NAME_HASH_TYPE_BYTES_PARAM(nameHashTypeBytes, nameHashTypeBytesLen));
+                    }
+                }
+                else        // Response
+                {
+                    if (sameCompleteMsg)
+                    {
+                        LogRedact(MDNS_LOG_CATEGORY_MDNS, MDNS_LOG_DEFAULT,
+                            "[A(%x, %x)] Sent a previous IPv4 mDNS response over unicast", msgHash, completeMsgHash);
+                    }
+                    else if (sameMsg)
+                    {
+                        LogRedact(MDNS_LOG_CATEGORY_MDNS, MDNS_LOG_DEFAULT,
+                            "[A(%x, %x)] Sent a previous IPv4 mDNS response to " PRI_IP_ADDR " over unicast via " PUB_S
+                            "/%u", msgHash, completeMsgHash, dstaddr, ifName, ifIndex);
+                    }
+                    else
+                    {
+                        LogRedact(MDNS_LOG_CATEGORY_MDNS, MDNS_LOG_DEFAULT,
+                            "[A(%x, %x)] Sent %u-byte IPv4 mDNS response to " PRI_IP_ADDR " over unicast via " PUB_S
+                            "/%u -- " DNS_MSG_ID_FLAGS ", counts: " DNS_MSG_COUNTS " " MDNS_NAME_HASH_TYPE_BYTES,
+                            msgHash, completeMsgHash, msgLen, dstaddr, ifName, ifIndex,
+                            DNS_MSG_ID_FLAGS_PARAM(hdr, IDFlags), DNS_MSG_COUNTS_PARAM(hdr, counts),
+                            MDNS_NAME_HASH_TYPE_BYTES_PARAM(nameHashTypeBytes, nameHashTypeBytesLen));
+                    }
+                }
+            }
+            else        // Receive
+            {
+                if (query)  // Query
+                {
+                    if (sameCompleteMsg)
+                    {
+                        LogRedact(MDNS_LOG_CATEGORY_MDNS, MDNS_LOG_DEFAULT,
+                            "[A(%x, %x)] Received a previous IPv4 mDNS query over unicast",
+                            msgHash, completeMsgHash);
+                    }
+                    else if (sameMsg)
+                    {
+                        LogRedact(MDNS_LOG_CATEGORY_MDNS, MDNS_LOG_DEFAULT,
+                            "[A(%x, %x)] Received a previous IPv4 mDNS query from " PRI_IP_ADDR " over unicast via "
+                            PUB_S "/%u", msgHash, completeMsgHash, srcaddr, ifName, ifIndex);
+                    }
+                    else
+                    {
+                        LogRedact(MDNS_LOG_CATEGORY_MDNS, MDNS_LOG_DEFAULT,
+                            "[A(%x, %x)] Received %u-byte IPv4 mDNS query from " PRI_IP_ADDR " over unicast via " PUB_S
+                            "/%u -- " DNS_MSG_ID_FLAGS ", counts: " DNS_MSG_COUNTS " " MDNS_NAME_HASH_TYPE_BYTES,
+                            msgHash, completeMsgHash, msgLen, srcaddr, ifName, ifIndex,
+                            DNS_MSG_ID_FLAGS_PARAM(hdr, IDFlags), DNS_MSG_COUNTS_PARAM(hdr, counts),
+                            MDNS_NAME_HASH_TYPE_BYTES_PARAM(nameHashTypeBytes, nameHashTypeBytesLen));
+                    }
+                }
+                else        // Response
+                {
+                    if (sameCompleteMsg)
+                    {
+                        LogRedact(MDNS_LOG_CATEGORY_MDNS, MDNS_LOG_DEFAULT,
+                            "[Q(%x, %x)] Received a previous IPv4 mDNS response over unicast",
+                            msgHash, completeMsgHash);
+                    }
+                    else if (sameMsg)
+                    {
+                        LogRedact(MDNS_LOG_CATEGORY_MDNS, MDNS_LOG_DEFAULT,
+                            "[Q(%x, %x)] Received a previous IPv4 mDNS response from " PRI_IP_ADDR " over unicast via "
+                            PUB_S "/%u", msgHash, completeMsgHash, srcaddr, ifName, ifIndex);
+                    }
+                    else
+                    {
+                        LogRedact(MDNS_LOG_CATEGORY_MDNS, MDNS_LOG_DEFAULT,
+                            "[Q(%x, %x)] Received %u-byte IPv4 mDNS response from " PRI_IP_ADDR " over unicast via "
+                            PUB_S "/%u -- " DNS_MSG_ID_FLAGS ", counts: " DNS_MSG_COUNTS " " MDNS_NAME_HASH_TYPE_BYTES,
+                            msgHash, completeMsgHash, msgLen, srcaddr, ifName, ifIndex,
+                            DNS_MSG_ID_FLAGS_PARAM(hdr, IDFlags), DNS_MSG_COUNTS_PARAM(hdr, counts),
+                            MDNS_NAME_HASH_TYPE_BYTES_PARAM(nameHashTypeBytes, nameHashTypeBytesLen));
+                    }
+                }
+            }
+        }
+    }
+    else // multicast DNS
+    {
+        if (ipv6Msg)    // IPv6
+        {
+            if (sent)   // Send
+            {
+                if (query)  // Query
+                {
+                    if (sameCompleteMsg)
+                    {
+                        LogRedact(MDNS_LOG_CATEGORY_MDNS, MDNS_LOG_DEFAULT,
+                            "[Q(%x, %x)] Sent a previous IPv6 mDNS query over multicast", msgHash, completeMsgHash);
+                    }
+                    else if (sameMsg)
+                    {
+                        LogRedact(MDNS_LOG_CATEGORY_MDNS, MDNS_LOG_DEFAULT,
+                            "[Q(%x, %x)] Sent a previous IPv6 mDNS query over multicast via " PUB_S "/%u", msgHash,
+                            completeMsgHash, ifName, ifIndex);
+                    }
+                    else
+                    {
+                        LogRedact(MDNS_LOG_CATEGORY_MDNS, MDNS_LOG_DEFAULT,
+                            "[Q(%x, %x)] Sent %u-byte IPv6 mDNS query over multicast via " PUB_S "/%u -- "
+                            DNS_MSG_ID_FLAGS ", counts: " DNS_MSG_COUNTS " " MDNS_NAME_HASH_TYPE_BYTES,
+                            msgHash, completeMsgHash, msgLen, ifName, ifIndex, DNS_MSG_ID_FLAGS_PARAM(hdr, IDFlags),
+                            DNS_MSG_COUNTS_PARAM(hdr, counts),
+                            MDNS_NAME_HASH_TYPE_BYTES_PARAM(nameHashTypeBytes, nameHashTypeBytesLen));
+                    }
+                }
+                else        // Response
+                {
+                    if (sameCompleteMsg)
+                    {
+                        LogRedact(MDNS_LOG_CATEGORY_MDNS, MDNS_LOG_DEFAULT,
+                            "[A(%x, %x)] Sent a previous IPv6 mDNS response over multicast", msgHash, completeMsgHash);
+                    }
+                    else if (sameMsg)
+                    {
+                        LogRedact(MDNS_LOG_CATEGORY_MDNS, MDNS_LOG_DEFAULT,
+                            "[A(%x, %x)] Sent a previous IPv6 mDNS response over multicast via " PUB_S "/%u", msgHash,
+                            completeMsgHash, ifName, ifIndex);
+                    }
+                    else
+                    {
+                        LogRedact(MDNS_LOG_CATEGORY_MDNS, MDNS_LOG_DEFAULT,
+                            "[A(%x, %x)] Sent %u-byte IPv6 mDNS response over multicast via " PUB_S "/%u -- "
+                            DNS_MSG_ID_FLAGS ", counts: " DNS_MSG_COUNTS " " MDNS_NAME_HASH_TYPE_BYTES,
+                            msgHash, completeMsgHash, msgLen, ifName, ifIndex, DNS_MSG_ID_FLAGS_PARAM(hdr, IDFlags),
+                            DNS_MSG_COUNTS_PARAM(hdr, counts),
+                            MDNS_NAME_HASH_TYPE_BYTES_PARAM(nameHashTypeBytes, nameHashTypeBytesLen));
+                    }
+                }
+            }
+            else        // Receive
+            {
+                if (query)  // Query
+                {
+                    if (sameCompleteMsg)
+                    {
+                        LogRedact(MDNS_LOG_CATEGORY_MDNS, MDNS_LOG_DEFAULT,
+                            "[A(%x, %x)] Received a previous IPv6 mDNS query over multicast", msgHash,
+                            completeMsgHash);
+                    }
+                    else if (sameMsg)
+                    {
+                        LogRedact(MDNS_LOG_CATEGORY_MDNS, MDNS_LOG_DEFAULT,
+                            "[A(%x, %x)] Received a previous IPv6 mDNS query from " PRI_IP_ADDR
+                            " over multicast via " PUB_S "/%u", msgHash, completeMsgHash, srcaddr, ifName,
+                            ifIndex);
+                    }
+                    else
+                    {
+                        LogRedact(MDNS_LOG_CATEGORY_MDNS, MDNS_LOG_DEFAULT,
+                            "[A(%x, %x)] Received %u-byte IPv6 mDNS query from " PRI_IP_ADDR
+                            " over multicast via " PUB_S "/%u -- " DNS_MSG_ID_FLAGS ", counts: " DNS_MSG_COUNTS
+                            " " MDNS_NAME_HASH_TYPE_BYTES, msgHash,
+                            completeMsgHash, msgLen, srcaddr, ifName, ifIndex,
+                            DNS_MSG_ID_FLAGS_PARAM(hdr, IDFlags), DNS_MSG_COUNTS_PARAM(hdr, counts),
+                            MDNS_NAME_HASH_TYPE_BYTES_PARAM(nameHashTypeBytes, nameHashTypeBytesLen));
+                    }
+                }
+                else        // Response
+                {
+                    if (sameCompleteMsg)
+                    {
+                        LogRedact(MDNS_LOG_CATEGORY_MDNS, MDNS_LOG_DEFAULT,
+                            "[Q(%x, %x)] Received a previous IPv6 mDNS response over multicast",
+                            msgHash, completeMsgHash);
+                    }
+                    else if (sameMsg)
+                    {
+                        LogRedact(MDNS_LOG_CATEGORY_MDNS, MDNS_LOG_DEFAULT,
+                            "[Q(%x, %x)] Received a previous IPv6 mDNS response from " PRI_IP_ADDR
+                            " over multicast via " PUB_S "/%u", msgHash, completeMsgHash, srcaddr, ifName,
+                            ifIndex);
+                    }
+                    else
+                    {
+                        LogRedact(MDNS_LOG_CATEGORY_MDNS, MDNS_LOG_DEFAULT,
+                            "[Q(%x, %x)] Received %u-byte IPv6 mDNS response from " PRI_IP_ADDR
+                            " over multicast via " PUB_S "/%u -- " DNS_MSG_ID_FLAGS ", counts: " DNS_MSG_COUNTS
+                            " " MDNS_NAME_HASH_TYPE_BYTES, msgHash, completeMsgHash, msgLen, srcaddr, ifName,
+                            ifIndex, DNS_MSG_ID_FLAGS_PARAM(hdr, IDFlags), DNS_MSG_COUNTS_PARAM(hdr, counts),
+                            MDNS_NAME_HASH_TYPE_BYTES_PARAM(nameHashTypeBytes, nameHashTypeBytesLen));
+                    }
+                }
+            }
+        }
+        else            // IPv4
+        {
+            if (sent)   // Send
+            {
+                if (query)  // Query
+                {
+                    if (sameCompleteMsg)
+                    {
+                        LogRedact(MDNS_LOG_CATEGORY_MDNS, MDNS_LOG_DEFAULT,
+                            "[Q(%x, %x)] Sent a previous IPv4 mDNS query over multicast", msgHash, completeMsgHash);
+                    }
+                    else if (sameMsg)
+                    {
+                        LogRedact(MDNS_LOG_CATEGORY_MDNS, MDNS_LOG_DEFAULT,
+                            "[Q(%x, %x)] Sent a previous IPv4 mDNS query over multicast via " PUB_S "/%u", msgHash,
+                            completeMsgHash, ifName, ifIndex);
+                    }
+                    else
+                    {
+                        LogRedact(MDNS_LOG_CATEGORY_MDNS, MDNS_LOG_DEFAULT,
+                            "[Q(%x, %x)] Sent %u-byte IPv4 mDNS query over multicast via " PUB_S "/%u -- "
+                            DNS_MSG_ID_FLAGS ", counts: " DNS_MSG_COUNTS " " MDNS_NAME_HASH_TYPE_BYTES,
+                            msgHash, completeMsgHash, msgLen, ifName, ifIndex, DNS_MSG_ID_FLAGS_PARAM(hdr, IDFlags),
+                            DNS_MSG_COUNTS_PARAM(hdr, counts),
+                            MDNS_NAME_HASH_TYPE_BYTES_PARAM(nameHashTypeBytes, nameHashTypeBytesLen));
+                    }
+                }
+                else        // Response
+                {
+                    if (sameCompleteMsg)
+                    {
+                        LogRedact(MDNS_LOG_CATEGORY_MDNS, MDNS_LOG_DEFAULT,
+                            "[A(%x, %x)] Sent a previous IPv4 mDNS response over multicast", msgHash, completeMsgHash);
+                    }
+                    else if (sameMsg)
+                    {
+                        LogRedact(MDNS_LOG_CATEGORY_MDNS, MDNS_LOG_DEFAULT,
+                            "[A(%x, %x)] Sent a previous IPv4 mDNS response over multicast via " PUB_S "/%u", msgHash,
+                            completeMsgHash, ifName, ifIndex);
+                    }
+                    else
+                    {
+                        LogRedact(MDNS_LOG_CATEGORY_MDNS, MDNS_LOG_DEFAULT,
+                            "[A(%x, %x)] Sent %u-byte IPv4 mDNS response over multicast via " PUB_S "/%u -- "
+                            DNS_MSG_ID_FLAGS ", counts: " DNS_MSG_COUNTS " " MDNS_NAME_HASH_TYPE_BYTES,
+                            msgHash, completeMsgHash, msgLen, ifName, ifIndex, DNS_MSG_ID_FLAGS_PARAM(hdr, IDFlags),
+                            DNS_MSG_COUNTS_PARAM(hdr, counts),
+                            MDNS_NAME_HASH_TYPE_BYTES_PARAM(nameHashTypeBytes, nameHashTypeBytesLen));
+                    }
+                }
+            }
+            else        // Receive
+            {
+                if (query)  // Query
+                {
+                    if (sameCompleteMsg)
+                    {
+                        LogRedact(MDNS_LOG_CATEGORY_MDNS, MDNS_LOG_DEFAULT,
+                            "[A(%x, %x)] Received a previous IPv4 mDNS query over multicast", msgHash,
+                            completeMsgHash);
+                    }
+                    else if (sameMsg)
+                    {
+                        LogRedact(MDNS_LOG_CATEGORY_MDNS, MDNS_LOG_DEFAULT,
+                            "[A(%x, %x)] Received a previous IPv4 mDNS query from " PRI_IP_ADDR
+                            " over multicast via " PUB_S "/%u", msgHash, completeMsgHash, srcaddr, ifName,
+                            ifIndex);
+                    }
+                    else
+                    {
+                        LogRedact(MDNS_LOG_CATEGORY_MDNS, MDNS_LOG_DEFAULT,
+                            "[A(%x, %x)] Received %u-byte IPv4 mDNS query from " PRI_IP_ADDR " over multicast"
+                            " via " PUB_S "/%u -- " DNS_MSG_ID_FLAGS ", counts: " DNS_MSG_COUNTS " "
+                            MDNS_NAME_HASH_TYPE_BYTES, msgHash, completeMsgHash, msgLen, srcaddr, ifName,
+                            ifIndex, DNS_MSG_ID_FLAGS_PARAM(hdr, IDFlags), DNS_MSG_COUNTS_PARAM(hdr, counts),
+                            MDNS_NAME_HASH_TYPE_BYTES_PARAM(nameHashTypeBytes, nameHashTypeBytesLen));
+                    }
+                }
+                else        // Response
+                {
+                    if (sameCompleteMsg)
+                    {
+                        LogRedact(MDNS_LOG_CATEGORY_MDNS, MDNS_LOG_DEFAULT,
+                            "[Q(%x, %x)] Received a previous IPv4 mDNS response over multicast",
+                            msgHash, completeMsgHash);
+                    }
+                    else if (sameMsg)
+                    {
+                        LogRedact(MDNS_LOG_CATEGORY_MDNS, MDNS_LOG_DEFAULT,
+                            "[Q(%x, %x)] Received a previous IPv4 mDNS response from " PRI_IP_ADDR
+                            " over multicast via " PUB_S "/%u", msgHash, completeMsgHash, srcaddr, ifName,
+                            ifIndex);
+                    }
+                    else
+                    {
+                        LogRedact(MDNS_LOG_CATEGORY_MDNS, MDNS_LOG_DEFAULT,
+                            "[Q(%x, %x)] Received %u-byte IPv4 mDNS response from " PRI_IP_ADDR
+                            " over multicast via " PUB_S "/%u -- " DNS_MSG_ID_FLAGS ", counts: " DNS_MSG_COUNTS
+                            " " MDNS_NAME_HASH_TYPE_BYTES, msgHash, completeMsgHash, msgLen, srcaddr, ifName,
+                            ifIndex, DNS_MSG_ID_FLAGS_PARAM(hdr, IDFlags), DNS_MSG_COUNTS_PARAM(hdr, counts),
+                            MDNS_NAME_HASH_TYPE_BYTES_PARAM(nameHashTypeBytes, nameHashTypeBytesLen));
+                    }
+                }
+            }
+        }
+    }
+}
+
 // Note: DumpPacket expects the packet header fields in host byte order, not network byte order
 mDNSexport void DumpPacket(mStatus status, mDNSBool sent, const char *transport,
     const mDNSAddr *srcaddr, mDNSIPPort srcport,const mDNSAddr *dstaddr, mDNSIPPort dstport, const DNSMessage *const msg,
@@ -3564,28 +4899,47 @@ mDNSexport void DumpPacket(mStatus status, mDNSBool sent, const char *transport,
 {
     const mDNSAddr zeroIPv4Addr = { mDNSAddrType_IPv4, {{{ 0 }}} };
     char action[32];
-    const char* interfaceName = "interface";
 
     if (!status) mDNS_snprintf(action, sizeof(action), sent ? "Sent" : "Received");
     else         mDNS_snprintf(action, sizeof(action), "ERROR %d %sing", status, sent ? "Send" : "Receiv");
 
-#if MDNSRESPONDER_SUPPORTS(APPLE, OS_LOG)
-    interfaceName = InterfaceNameForID(&mDNSStorage, interfaceID);
+#if __APPLE__
+    const mDNSu32 interfaceIndex = IIDPrintable(interfaceID);
+    const char *const interfaceName = InterfaceNameForID(&mDNSStorage, interfaceID);
+#else
+    const mDNSu32 interfaceIndex = mDNSPlatformInterfaceIndexfromInterfaceID(&mDNSStorage, interfaceID, mDNStrue);
+    const char *const interfaceName = "interface";
 #endif
 
-    LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_INFO,
-        "[Q%u] " PUB_S " " PUB_S " DNS Message %lu bytes from " PRI_IP_ADDR ":%d to " PRI_IP_ADDR ":%d via " PUB_S " (%p)",
-        mDNSVal16(msg->h.id), action, transport, (unsigned long)(end - (const mDNSu8 *)msg),
-        srcaddr ? srcaddr : &zeroIPv4Addr, mDNSVal16(srcport), dstaddr ? dstaddr : &zeroIPv4Addr, mDNSVal16(dstport),
-        interfaceName, interfaceID);
-    DNSMessageDumpToLog(msg, end);
+    if (!mDNSOpaque16IsZero(msg->h.id))
+    {
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT, "[Q%u] " PUB_S " " PUB_S " DNS Message %lu bytes from "
+            PRI_IP_ADDR ":%d to " PRI_IP_ADDR ":%d via " PUB_S " (%p)", mDNSVal16(msg->h.id), action, transport,
+            (unsigned long)(end - (const mDNSu8 *)msg), srcaddr ? srcaddr : &zeroIPv4Addr, mDNSVal16(srcport),
+            dstaddr ? dstaddr : &zeroIPv4Addr, mDNSVal16(dstport), interfaceName, interfaceID);
+        DNSMessageDumpToLog(msg, end);
+    }
+    else
+    {
+        DumpMDNSPacket(sent, msg, end, srcaddr, srcport, dstaddr, dstport, interfaceIndex, interfaceName);
+        if (status)
+        {
+            if (sent)
+            {
+                LogRedact(MDNS_LOG_CATEGORY_MDNS, MDNS_LOG_ERROR,
+                    "Sending mDNS message failed - mStatus: %d", status);
+            }
+            else
+            {
+                LogRedact(MDNS_LOG_CATEGORY_MDNS, MDNS_LOG_ERROR,
+                    "Receiving mDNS message failed - mStatus: %d", status);
+            }
+        }
+    }
 }
 
 // ***************************************************************************
-#if COMPILER_LIKES_PRAGMA_MARK
-#pragma mark -
-#pragma mark - Packet Sending Functions
-#endif
+// MARK: - Packet Sending Functions
 
 // Stub definition of TCPSocket_struct so we can access flags field. (Rest of TCPSocket_struct is platform-dependent.)
 struct TCPSocket_struct { mDNSIPPort port; TCPSocketFlags flags; /* ... */ };
@@ -3601,18 +4955,11 @@ mDNSexport mStatus mDNSSendDNSMessage(mDNS *const m, DNSMessage *const msg, mDNS
     mStatus status = mStatus_NoError;
     const mDNSu16 numAdditionals = msg->h.numAdditionals;
 
-#if APPLE_OSX_mDNSResponder
-    // maintain outbound packet statistics
-    if (mDNSOpaque16IsZero(msg->h.id))
-        m->MulticastPacketsSent++;
-    else
-        m->UnicastPacketsSent++;
-#endif // APPLE_OSX_mDNSResponder
 
     // Zero-length message data is okay (e.g. for a DNS Update ack, where all we need is an ID and an error code
     if (end < msg->data || end - msg->data > AbsoluteMaxDNSMessageData)
     {
-        LogMsg("mDNSSendDNSMessage: invalid message %p %p %d", msg->data, end, end - msg->data);
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT, "mDNSSendDNSMessage: invalid message %p %p %ld", msg->data, end, end - msg->data);
         return mStatus_BadParamErr;
     }
 
@@ -3620,7 +4967,21 @@ mDNSexport mStatus mDNSSendDNSMessage(mDNS *const m, DNSMessage *const msg, mDNS
     SwapDNSHeaderBytes(msg);
 
     if (authInfo) DNSDigest_SignMessage(msg, &end, authInfo, 0);    // DNSDigest_SignMessage operates on message in network byte order
-    if (!end) { LogMsg("mDNSSendDNSMessage: DNSDigest_SignMessage failed"); status = mStatus_NoMemoryErr; }
+
+#if defined(DEBUG) && DEBUG
+    if (authInfo && end)
+    {
+        // If this is a debug build, every time when we sign the response, use the verifying function to ensure that
+        // both functions work correctly.
+        DNSDigest_VerifyMessage_Verify(msg, end, authInfo);
+    }
+#endif
+
+    if (!end)
+    {
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT, "mDNSSendDNSMessage: DNSDigest_SignMessage failed");
+        status = mStatus_NoMemoryErr;
+    }
     else
     {
         // Send the packet on the wire
@@ -3643,7 +5004,7 @@ mDNSexport mStatus mDNSSendDNSMessage(mDNS *const m, DNSMessage *const msg, mDNS
                 nsent = mDNSPlatformWriteTCP(tcpSrc, buf, msglen+2);
                 if (nsent != (msglen + 2))
                 {
-                    LogMsg("mDNSSendDNSMessage: write message failed %d/%d", nsent, msglen);
+                    LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT, "mDNSSendDNSMessage: write message failed %ld/%d", nsent, msglen);
                     status = mStatus_ConnFailed;
                 }
                 mDNSPlatformMemFree(buf);
@@ -3653,7 +5014,7 @@ mDNSexport mStatus mDNSSendDNSMessage(mDNS *const m, DNSMessage *const msg, mDNS
                 nsent = mDNSPlatformWriteTCP(tcpSrc, (char*)lenbuf, 2);
                 if (nsent != 2)
                 {
-                    LogMsg("mDNSSendDNSMessage: write msg length failed %d/%d", nsent, 2);
+                    LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT, "mDNSSendDNSMessage: write msg length failed %ld/%d", nsent, 2);
                     status = mStatus_ConnFailed;
                 }
                 else
@@ -3661,7 +5022,7 @@ mDNSexport mStatus mDNSSendDNSMessage(mDNS *const m, DNSMessage *const msg, mDNS
                     nsent = mDNSPlatformWriteTCP(tcpSrc, (char *)msg, msglen);
                     if (nsent != msglen)
                     {
-                        LogMsg("mDNSSendDNSMessage: write msg body failed %d/%d", nsent, msglen);
+                        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT, "mDNSSendDNSMessage: write msg body failed %ld/%d", nsent, msglen);
                         status = mStatus_ConnFailed;
                     }
                 }
@@ -3672,21 +5033,17 @@ mDNSexport mStatus mDNSSendDNSMessage(mDNS *const m, DNSMessage *const msg, mDNS
     // Swap the integer values back the way they were (remember that numAdditionals may have been changed by putHINFO and/or SignMessage)
     SwapDNSHeaderBytes(msg);
 
-    // Dump the packet with the HINFO and TSIG
-    if (mDNS_PacketLoggingEnabled && !mDNSOpaque16IsZero(msg->h.id))
+    char *transport = "UDP";
+    mDNSIPPort portNumber = udpSrc ? udpSrc->port : MulticastDNSPort;
+    if (tcpSrc)
     {
-        char *transport = "UDP";
-        mDNSIPPort portNumber = udpSrc ? udpSrc->port : MulticastDNSPort;
-        if (tcpSrc)
-        {
-            if (tcpSrc->flags)
-                transport = "TLS";
-            else
-                transport = "TCP";
-            portNumber = tcpSrc->port;
-        }
-        DumpPacket(status, mDNStrue, transport, mDNSNULL, portNumber, dst, dstport, msg, end, InterfaceID);
+        if (tcpSrc->flags)
+            transport = "TLS";
+        else
+            transport = "TCP";
+        portNumber = tcpSrc->port;
     }
+    DumpPacket(status, mDNStrue, transport, mDNSNULL, portNumber, dst, dstport, msg, end, InterfaceID);
 
     // put the number of additionals back the way it was
     msg->h.numAdditionals = numAdditionals;
@@ -3695,12 +5052,125 @@ mDNSexport mStatus mDNSSendDNSMessage(mDNS *const m, DNSMessage *const msg, mDNS
 }
 
 // ***************************************************************************
-#if COMPILER_LIKES_PRAGMA_MARK
-#pragma mark -
-#pragma mark - RR List Management & Task Management
+// MARK: - DNSQuestion Functions
+
+
+
+
+// ***************************************************************************
+// MARK: - RR List Management & Task Management
+
+mDNSexport void mDNS_VerifyLockState(const char *const operation, const mDNSBool checkIfLockHeld,
+    const mDNSu32 mDNS_busy, const mDNSu32 mDNS_reentrancy, const char *const functionName, const mDNSu32 lineNumber)
+{
+    static const char *lastLockOperator = mDNSNULL; // The name of the function that succeeded in doing lock operation last time.
+    static mDNSu32 lineNumberlastLockOperator = 0; // The line number in the source code when this function gets called last time.
+
+#define CRASH_ON_LOCK_ERROR 0
+#if (CRASH_ON_LOCK_ERROR)
+    // When CRASH_ON_LOCK_ERROR is set to 1, if we encounter lock error, we will make mDNSResponder crash immediately
+    // to let the bug to be identified easily.
+    mDNSBool lockErrorEncountered = mDNSfalse;
 #endif
 
-mDNSexport void mDNS_Lock_(mDNS *const m, const char * const functionname)
+    if (checkIfLockHeld)
+    {
+        // If the lock is held by the caller, then the number of times that the lock has been grabbed should be one more
+        // than the number of times that the lock has been dropped, so that only one lock is currently being held.
+        if (mDNS_busy > mDNS_reentrancy + 1)
+        {
+            LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_FAULT,
+                "Lock failure: Check Lock, lock was grabbed by multiple callers - "
+                "caller: " PUB_S " at line %u, last successful lock holder: " PUB_S " at line %u, "
+                "mDNS_busy (%u) != mDNS_reentrancy (%u).", functionName, lineNumber, lastLockOperator,
+                lineNumberlastLockOperator, mDNS_busy, mDNS_reentrancy);
+        #if (CRASH_ON_LOCK_ERROR)
+            lockErrorEncountered = mDNStrue;
+        #endif
+        }
+        else if (mDNS_busy < mDNS_reentrancy + 1)
+        {
+            LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_FAULT,
+                "Lock failure: Check Lock, last lock dropper dropped the lock before grabbing it - "
+                "caller: " PUB_S " at line %u, last lock dropper: " PUB_S " at line %u, "
+                "mDNS_busy (%u) != mDNS_reentrancy (%u).", functionName, lineNumber, lastLockOperator,
+                lineNumberlastLockOperator, mDNS_busy, mDNS_reentrancy);
+        #if (CRASH_ON_LOCK_ERROR)
+            lockErrorEncountered = mDNStrue;
+        #endif
+        }
+    }
+    else
+    {
+        // In non-critical section:
+        // The number of times that the lock has been grabbed should be equal to the number of times that the lock has
+        // been dropped, which means, no one is currently holding the real lock.
+        if (mDNS_busy == mDNS_reentrancy)
+        {
+            switch (operation[0])
+            {
+                case 'L': // "Lock" (it is paired with "Unlock")
+                case 'D': // "Drop Lock" (it is paired with "Reclaim Lock")
+                    // Add new lock state, and we need to remember who succeeds in doing the operation because it might
+                    // lead to invalid lock state.
+                    lastLockOperator = functionName;
+                    lineNumberlastLockOperator = lineNumber;
+                    break;
+
+                case 'U': // "Unlock"
+                case 'R': // "Reclaim Lock"
+                    // Remove the previous lock state, and we can remove the name and the line number that has been
+                    // saved.
+                    lastLockOperator = mDNSNULL;
+                    lineNumberlastLockOperator = 0;
+                case 'C': // "Check Lock"
+                    // "Check Lock" operation will never change the lock state, so no need to take a note for that.
+                    break;
+
+                default:
+                    LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_FAULT, "Invalid lock operation - " PUB_S, operation);
+                    break;
+            }
+        }
+        else if (mDNS_busy > mDNS_reentrancy)
+        {
+            // If mDNS_busy is greater than mDNS_reentrancy, there is someone who has grabbed the lock. This is invalid
+            // in a critical section.
+            LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_FAULT,
+                "Lock failure: " PUB_S ", last lock holder still holds the lock - "
+                "caller: " PUB_S " at line %u, last successful lock holder: " PUB_S " at line %u, "
+                "mDNS_busy (%u) != mDNS_reentrancy (%u).", operation, functionName, lineNumber, lastLockOperator,
+                lineNumberlastLockOperator, mDNS_busy, mDNS_reentrancy);
+        #if (CRASH_ON_LOCK_ERROR)
+            lockErrorEncountered = mDNStrue;
+        #endif
+        }
+        else // m->mDNS_busy < m->mDNS_reentrancy
+        {
+            // If mDNS_busy is less than mDNS_reentrancy, something bad happens, because no one should drop the lock
+            // before grabbing it successfully. This should never heppen.
+            LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_FAULT,
+                "Lock failure: " PUB_S ", last lock dropper dropped the lock before grabbing it - "
+                "caller: " PUB_S " at line %u, last lock dropper: " PUB_S " at line %u, "
+                "mDNS_busy (%u) != mDNS_reentrancy (%u).", operation, functionName, lineNumber, lastLockOperator,
+                lineNumberlastLockOperator, mDNS_busy, mDNS_reentrancy);
+        #if (CRASH_ON_LOCK_ERROR)
+            lockErrorEncountered = mDNStrue;
+        #endif
+        }
+    }
+
+#if (CRASH_ON_LOCK_ERROR)
+    if (lockErrorEncountered)
+    {
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_ERROR,
+                  "Encounter lock error, make mDNSResponder crash immediately.");
+        assert(0);
+    }
+#endif
+}
+
+mDNSexport void mDNS_Lock_(mDNS *const m, const char *const functionName, const mDNSu32 lineNumber)
 {
     // MUST grab the platform lock FIRST!
     mDNSPlatformLock(m);
@@ -3709,21 +5179,26 @@ mDNSexport void mDNS_Lock_(mDNS *const m, const char * const functionname)
     // However, when we call a client callback mDNS_busy is one, and we increment mDNS_reentrancy too
     // If that client callback does mDNS API calls, mDNS_reentrancy and mDNS_busy will both be one
     // If mDNS_busy != mDNS_reentrancy that's a bad sign
-    if (m->mDNS_busy != m->mDNS_reentrancy)
-        LogFatalError("%s: mDNS_Lock: Locking failure! mDNS_busy (%ld) != mDNS_reentrancy (%ld)", functionname, m->mDNS_busy, m->mDNS_reentrancy);
+    mDNS_VerifyLockState("Lock", mDNSfalse, m->mDNS_busy, m->mDNS_reentrancy, functionName, lineNumber);
 
     // If this is an initial entry into the mDNSCore code, set m->timenow
     // else, if this is a re-entrant entry into the mDNSCore code, m->timenow should already be set
     if (m->mDNS_busy == 0)
     {
         if (m->timenow)
-            LogMsg("%s: mDNS_Lock: m->timenow already set (%ld/%ld)", functionname, m->timenow, mDNS_TimeNow_NoLock(m));
+        {
+            LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT,
+                PUB_S ": mDNS_Lock: m->timenow already set (%d/%d)", functionName, m->timenow, mDNS_TimeNow_NoLock(m));
+        }
+
         m->timenow = mDNS_TimeNow_NoLock(m);
         if (m->timenow == 0) m->timenow = 1;
     }
     else if (m->timenow == 0)
     {
-        LogMsg("%s: mDNS_Lock: m->mDNS_busy is %ld but m->timenow not set", functionname, m->mDNS_busy);
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT,
+            PUB_S ": mDNS_Lock: m->mDNS_busy is %u but m->timenow not set", functionName, m->mDNS_busy);
+
         m->timenow = mDNS_TimeNow_NoLock(m);
         if (m->timenow == 0) m->timenow = 1;
     }
@@ -3731,7 +5206,10 @@ mDNSexport void mDNS_Lock_(mDNS *const m, const char * const functionname)
     if (m->timenow_last - m->timenow > 0)
     {
         m->timenow_adjust += m->timenow_last - m->timenow;
-        LogMsg("%s: mDNSPlatformRawTime went backwards by %ld ticks; setting correction factor to %ld", functionname, m->timenow_last - m->timenow, m->timenow_adjust);
+        LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT,
+            PUB_S ": mDNSPlatformRawTime went backwards by %d ticks; setting correction factor to %d",
+            functionName, m->timenow_last - m->timenow, m->timenow_adjust);
+
         m->timenow = m->timenow_last;
     }
     m->timenow_last = m->timenow;
@@ -3773,27 +5251,62 @@ mDNSlocal mDNSs32 GetNextScheduledEvent(const mDNS *const m)
     if (e - m->NextScheduledSPS      > 0) e = m->NextScheduledSPS;
     if (e - m->NextScheduledKA       > 0) e = m->NextScheduledKA;
 
-#if MDNSRESPONDER_SUPPORTS(APPLE, BONJOUR_ON_DEMAND)
-    if (m->NextBonjourDisableTime && (e - m->NextBonjourDisableTime > 0)) e = m->NextBonjourDisableTime;
+
+    // Check if it is time to stop domain enumeration.
+    for (const DomainEnumerationOp *op = m->domainsToDoEnumeration; op != mDNSNULL; op = op->next)
+    {
+        // Iterate over all types of domain enumeration.
+        for (mDNSu32 type = 0; type < mDNS_DomainTypeMaxCount; type++)
+        {
+            if (op->enumerations[type] == mDNSNULL)
+            {
+                continue;
+            }
+
+            // Only check the domain enumeration that starts the stopping process.
+            if (op->enumerations[type]->state != DomainEnumerationState_StopInProgress)
+            {
+                continue;
+            }
+
+            if (e - op->enumerations[type]->nextStopTime > 0)
+            {
+                e = op->enumerations[type]->nextStopTime;
+            }
+        }
+    }
+
+#if MDNSRESPONDER_SUPPORTS(COMMON, LOCAL_DNS_RESOLVER_DISCOVERY)
+    const mDNSs32 nextResolverDiscoveryEvent = ResolverDiscovery_GetNextScheduledEvent();
+    if (nextResolverDiscoveryEvent && (e - nextResolverDiscoveryEvent > 0)) e = nextResolverDiscoveryEvent;
 #endif
 
     // NextScheduledSPRetry only valid when DelaySleep not set
     if (!m->DelaySleep && m->SleepLimit && e - m->NextScheduledSPRetry > 0) e = m->NextScheduledSPRetry;
     if (m->DelaySleep && e - m->DelaySleep > 0) e = m->DelaySleep;
 
-    if (m->SuppressSending)
+    if (m->SuppressQueries)
     {
-        if (e - m->SuppressSending       > 0) e = m->SuppressSending;
+        if (e - m->SuppressQueries       > 0) e = m->SuppressQueries;
     }
     else
     {
         if (e - m->NextScheduledQuery    > 0) e = m->NextScheduledQuery;
         if (e - m->NextScheduledProbe    > 0) e = m->NextScheduledProbe;
+    }
+    if (m->SuppressResponses)
+    {
+        if (e - m->SuppressResponses     > 0) e = m->SuppressResponses;
+    }
+    else
+    {
         if (e - m->NextScheduledResponse > 0) e = m->NextScheduledResponse;
     }
     if (e - m->NextScheduledStopTime > 0) e = m->NextScheduledStopTime;
 
     if (m->NextBLEServiceTime && (e - m->NextBLEServiceTime > 0)) e = m->NextBLEServiceTime;
+
+
 
     return(e);
 }
@@ -3850,8 +5363,10 @@ mDNSexport void ShowTaskSchedulingError(mDNS *const m)
     if (m->DelaySleep && m->timenow - m->DelaySleep >= 0)
         LogTSE("Task Scheduling Error: m->DelaySleep %d",            m->timenow - m->DelaySleep);
 
-    if (m->SuppressSending && m->timenow - m->SuppressSending >= 0)
-        LogTSE("Task Scheduling Error: m->SuppressSending %d",       m->timenow - m->SuppressSending);
+    if (m->SuppressQueries && m->timenow - m->SuppressQueries >= 0)
+        LogTSE("Task Scheduling Error: m->SuppressQueries %d",       m->timenow - m->SuppressQueries);
+    if (m->SuppressResponses && m->timenow - m->SuppressResponses >= 0)
+        LogTSE("Task Scheduling Error: m->SuppressResponses %d",     m->timenow - m->SuppressResponses);
     if (m->timenow - m->NextScheduledQuery    >= 0)
         LogTSE("Task Scheduling Error: m->NextScheduledQuery %d",    m->timenow - m->NextScheduledQuery);
     if (m->timenow - m->NextScheduledProbe    >= 0)
@@ -3873,20 +5388,23 @@ mDNSexport void ShowTaskSchedulingError(mDNS *const m)
     mDNS_Unlock(m);
 }
 
-mDNSexport void mDNS_Unlock_(mDNS *const m, const char *const functionname)
+mDNSexport void mDNS_Unlock_(mDNS *const m, const char *const functionName, const mDNSu32 lineNumber)
 {
     // Decrement mDNS_busy
     m->mDNS_busy--;
 
     // Check for locking failures
-    if (m->mDNS_busy != m->mDNS_reentrancy)
-        LogFatalError("%s: mDNS_Unlock: Locking failure! mDNS_busy (%ld) != mDNS_reentrancy (%ld)", functionname, m->mDNS_busy, m->mDNS_reentrancy);
+    mDNS_VerifyLockState("Unlock", mDNSfalse, m->mDNS_busy, m->mDNS_reentrancy, functionName, lineNumber);
 
     // If this is a final exit from the mDNSCore code, set m->NextScheduledEvent and clear m->timenow
     if (m->mDNS_busy == 0)
     {
         m->NextScheduledEvent = GetNextScheduledEvent(m);
-        if (m->timenow == 0) LogMsg("%s: mDNS_Unlock: ERROR! m->timenow aready zero", functionname);
+        if (m->timenow == 0)
+        {
+            LogRedact(MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_ERROR, PUB_S ": mDNS_Unlock: ERROR! m->timenow aready zero",
+                      functionName);
+        }
         m->timenow = 0;
     }
 
@@ -3895,10 +5413,7 @@ mDNSexport void mDNS_Unlock_(mDNS *const m, const char *const functionname)
 }
 
 // ***************************************************************************
-#if COMPILER_LIKES_PRAGMA_MARK
-#pragma mark -
-#pragma mark - Specialized mDNS version of vsnprintf
-#endif
+// MARK: - Specialized mDNS version of vsnprintf
 
 static const struct mDNSprintf_format
 {
@@ -3925,7 +5440,7 @@ mDNSexport mDNSu32 mDNS_vsnprintf(char *sbuffer, mDNSu32 buflen, const char *fmt
     buflen--;       // Pre-reserve one space in the buffer for the terminating null
     if (buflen == 0) goto exit;
 
-    for (c = *fmt; c != 0; c = *++fmt)
+    for (c = *fmt; c != '\0'; c = (c != '\0') ? *++fmt : c)
     {
         unsigned long n;
         int hexdump = mDNSfalse;
@@ -4039,17 +5554,28 @@ decimal:    if (!F.havePrecision)
                     s = mDNS_VACB;              // Adjust s to point to the start of the buffer, not the end
                     if (F.altForm)
                     {
-                        mDNSAddr *ip = (mDNSAddr*)a;
+                        const mDNSAddr *const ip = (const mDNSAddr *)a;
                         switch (ip->type)
                         {
                         case mDNSAddrType_IPv4: F.precision =  4; a = (unsigned char *)&ip->ip.v4; break;
                         case mDNSAddrType_IPv6: F.precision = 16; a = (unsigned char *)&ip->ip.v6; break;
-                        default:                F.precision =  0; break;
+                        default:
+                            if (ip->type == mDNSAddrType_None)
+                            {
+                                i = mDNS_snprintf(mDNS_VACB, sizeof(mDNS_VACB), "<<UNSPECIFIED IP ADDRESS>>");
+                            }
+                            else
+                            {
+                                i = mDNS_snprintf(mDNS_VACB, sizeof(mDNS_VACB),
+                                    "<<ERROR: %%#a used with unsupported type: %d>>", ip->type);
+                            }
+                            F.precision = 0;
+                            break;
                         }
                     }
-                    if (F.altForm && !F.precision)
-                        i = mDNS_snprintf(mDNS_VACB, sizeof(mDNS_VACB), "«ZERO ADDRESS»");
-                    else switch (F.precision)
+                    if (!F.altForm || (F.precision != 0))
+                    {
+                        switch (F.precision)
                         {
                         case  4: i = mDNS_snprintf(mDNS_VACB, sizeof(mDNS_VACB), "%d.%d.%d.%d",
                                                    a[0], a[1], a[2], a[3]); break;
@@ -4115,6 +5641,7 @@ decimal:    if (!F.havePrecision)
                         default: i = mDNS_snprintf(mDNS_VACB, sizeof(mDNS_VACB), "%s", "<< ERROR: Must specify"
                                                    " address size (i.e. %.4a=IPv4, %.6a=Ethernet, %.16a=IPv6) >>"); break;
                         }
+                    }
                 }
             }
             break;
@@ -4141,7 +5668,9 @@ hexadecimal: if (F.lSize) n = va_arg(arg, unsigned long);
                     F.precision = mDNS_VACB_Size - 1;
                 for (i = 0; n; n /= 16, i++) *--s = digits[n % 16];
                 for (; i < F.precision; i++) *--s = '0';
+#ifndef FUZZING // Pascal strings aren't supported for fuzzing
                 if (F.altForm) { *--s = (char)c; *--s = '0'; i += 2; }
+#endif
                 break;
 
             case 'c':  *--s = (char)va_arg(arg, int); i = 1; break;
@@ -4179,7 +5708,9 @@ hexadecimal: if (F.lSize) n = va_arg(arg, unsigned long);
                             }
                         }
                         break;
+#ifndef FUZZING // Pascal strings aren't supported for fuzzing
                     case 1: i = (unsigned char) *s++; break;                // Pascal string
+#endif
                     case 2: {                                               // DNS label-sequence name
                         unsigned char *a = (unsigned char *)s;
                         s = mDNS_VACB;                  // Adjust s to point to the start of the buffer, not the end
@@ -4201,6 +5732,8 @@ hexadecimal: if (F.lSize) n = va_arg(arg, unsigned long);
                         s = mDNS_VACB;                  // Reset s back to the start of the buffer
                         break;
                     }
+                    default:
+                        break;
                     }
                 // Make sure we don't truncate in the middle of a UTF-8 character (see similar comment below)
                 if (F.havePrecision && i > F.precision)
@@ -4213,14 +5746,17 @@ hexadecimal: if (F.lSize) n = va_arg(arg, unsigned long);
                 }
                 break;
 
-            case 'n':  s = va_arg(arg, char *);
+#ifndef FUZZING
+            case 'n':
+                s = va_arg(arg, char *);
                 if      (F.hSize) *(short *) s = (short)nwritten;
                 else if (F.lSize) *(long  *) s = (long)nwritten;
                 else *(int   *) s = (int)nwritten;
                 continue;
+#endif
 
             default:    s = mDNS_VACB;
-                i = mDNS_snprintf(mDNS_VACB, sizeof(mDNS_VACB), "<<UNKNOWN FORMAT CONVERSION CODE %%%c>>", c);
+                i = mDNS_snprintf(mDNS_VACB, sizeof(mDNS_VACB), "<<UNKNOWN FORMAT CONVERSION CODE %%%c>>", mDNSIsPrintASCII(c) ? c : ' ');
                 break;
 
             case '%':  *sbuffer++ = (char)c;
@@ -4236,6 +5772,7 @@ hexadecimal: if (F.lSize) n = va_arg(arg, unsigned long);
 
             if (hexdump)
             {
+#ifndef FUZZING
                 char *dst = sbuffer;
                 const char *const lim = &sbuffer[buflen - nwritten];
                 if (F.havePrecision)
@@ -4250,6 +5787,7 @@ hexadecimal: if (F.lSize) n = va_arg(arg, unsigned long);
                 }
                 i = (unsigned int)(dst - sbuffer);
                 sbuffer = dst;
+#endif
             }
             else
             {
@@ -4289,14 +5827,12 @@ mDNSexport mDNSu32 mDNS_snprintf(char *sbuffer, mDNSu32 buflen, const char *fmt,
     return(length);
 }
 
-#if !MDNSRESPONDER_SUPPORTS(APPLE, QUERIER)
 mDNSexport mDNSu32 mDNS_GetNextResolverGroupID(void)
 {
     static mDNSu32 lastID = 0;
     if (++lastID == 0) lastID = 1; // Valid resolver group IDs are non-zero.
     return(lastID);
 }
-#endif
 
 #define kReverseIPv6Domain  ((const domainname *) "\x3" "ip6" "\x4" "arpa")
 
